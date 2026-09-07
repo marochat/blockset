@@ -27,6 +27,7 @@ APIキー・キャッシュはabuseipdb_check.pyと共用（DEFAULT_KEY_FILE / D
 """
 
 import os
+import re
 import sys
 import time
 import argparse
@@ -79,6 +80,12 @@ def main():
     rate_limited = False
 
     for raw_ip in args.ips:
+        # 呼び出し元（Perl側）は正規表現で抽出したIPしか渡さない想定だが、
+        # 万一不正な形式が来てもここで1件エラーにするだけで残りの処理は続ける
+        # （ここで例外を投げると後続のIPが軒並み未処理になってしまうため）。
+        if not re.match(r'^\d{1,3}(\.\d{1,3}){3}$', raw_ip):
+            print("%s\tERROR\tinvalid_ip" % raw_ip)
+            continue
         entry = ipv4adrset(raw_ip)
         key = str(entry)
         cached = cache.get(key)
