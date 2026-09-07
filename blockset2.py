@@ -32,14 +32,23 @@
 # [新規追加ログ系（実測: いずれも約1.5日分の実データで再犯IPの集中を確認済み）]
 #   5. auth.logからSSHのパスワード総当たり（Failed password / Invalid user）を検知。
 #      実測: 1.5日で12ユニークIP中9個が閾値5回超、最多253回。
-#   6. syslog中のnginx_root_container（全ドメイン共通のリバースプロキシ）の
-#      アクセスログから、WordPressログイン総当たり（POST /wp-login.php・
-#      /xmlrpc.php）と、存在しないパスへの404多発（脆弱性スキャナーの典型挙動）
-#      を検知。実測: wp-login系は1.5日で116ユニークIP中3個が閾値超（最多103回）、
-#      404多発は157ユニークIP中34個が閾値超（最多3052回）。
+#   6. nginx_root_container（全ドメイン共通のリバースプロキシ）のアクセスログから、
+#      WordPressログイン総当たり（POST /wp-login.php・/xmlrpc.php）と、存在しない
+#      パスへの404多発（脆弱性スキャナーの典型挙動）を検知。実測: wp-login系は
+#      1.5日で116ユニークIP中3個が閾値超（最多103回）、404多発は157ユニークIP中
+#      34個が閾値超（最多3052回）。
 #      downstream側の個別nginx（nginx_wp等）はremote_addrがproxyの内部IPに
 #      書き換わってしまいクライアントIPが取れないため対象外とし、実クライアント
 #      IPが残るnginx_root_container側のログだけを見る。
+#      【2026-09-07修正】当初はこのログが/var/log/syslogに混在していたため対象
+#      パスをsyslogにしていたが、9/6に/etc/rsyslog.d/40-docker.confを復元して
+#      以降はnginx_root_containerのログは専用の/var/log/docker/00_nginx_proxy_info.log
+#      にのみ出力されるようになった（syslogには来なくなった）。この変更に追従して
+#      いなかったため、復元後に発生した新規のWeb攻撃をblockset2.py本体（ufwブロック
+#      判断用）が検知できなくなっていた不具合を修正し、対象パスをweb_log_default
+#      （00_nginx_proxy_info.log）に切り替えた。logwatch側のカスタムサービス
+#      web_security（logwatch_custom_report_design.md参照）は元々このファイルを
+#      見ていたため影響なし。
 #
 # 現時点ではblockset.pyを置き換えるものではなく、並行稼働で検出結果を比較検証する
 # ための別バージョン。/root/bin/blockset.pyのシンボリックリンクは意図的に張り替えて
@@ -75,6 +84,11 @@ exclusions = []
 maillog_default = "/var/log/mail.log"
 authlog_default = "/var/log/auth.log"
 syslog_default = "/var/log/syslog"
+# 2026-09-06に/etc/rsyslog.d/40-docker.confを復元して以降、nginx_root_containerの
+# アクセスログは/var/log/syslogには来ず、この専用ファイルにのみ出力される
+# （daily rotate 14世代、詳細はCLAUDE.md「移行後の追加対応」参照）。
+# Web層検知(pattern_func_web)はこちらを対象にする（2026-09-07修正）。
+web_log_default = "/var/log/docker/00_nginx_proxy_info.log"
 
 ipset_ufw = "/etc/ufw/before.rules"
 ipset_start_line = "blacklist-ipset-S"
@@ -213,9 +227,9 @@ def pattern_func_sshd(lst, line):
         lst.append(res.group(1))
     return lst
 
-# (6) syslog中のnginx_root_container（jwilder/nginx-proxy、全ドメイン共通の
-# リバースプロキシ）のアクセスログから、Webレイヤーの不正アクセスらしいIPを
-# 抽出する。ログ行はdockerのsyslogロギングドライバ経由で
+# (6) nginx_root_container（jwilder/nginx-proxy、全ドメイン共通のリバースプロキシ）の
+# アクセスログ（/var/log/docker/00_nginx_proxy_info.log）から、Webレイヤーの
+# 不正アクセスらしいIPを抽出する。ログ行はdockerのsyslogロギングドライバ経由で
 # "...nginx-root/nginx_root_container/<container_id>[<pid>]: <色付けエスケープ>
 # <ホスト名> <クライアントIP> - <remote_user> [<timestamp>] "<method> <path>
 # <proto>" <status> ..." という形で流れてくる。
@@ -391,7 +405,7 @@ def set_blocklist_ufw(newips):
 def main():
     # オプション解析
     parser = argparse.ArgumentParser(description='blockset2.py collection of unauthorized access list and restart firewall(ufw) - detection patterns reworked 2026-09-06')
-    parser.add_argument('logfile', nargs='?', help='input log file (omit to scan the 3 default sources: ' + maillog_default + ', ' + authlog_default + ', ' + syslog_default + ')', default=None)
+    parser.add_argument('logfile', nargs='?', help='input log file (omit to scan the 3 default sources: ' + maillog_default + ', ' + authlog_default + ', ' + web_log_default + ')', default=None)
     parser.add_argument('-n', '--none', action='store_true', help='Check only mode.')
     parser.add_argument('-f', '--force', action='store_true', help='bloclist force update, unless new record.')
     parser.add_argument('-d', '--debug', action='store_true', help='debug print mode')
@@ -450,7 +464,7 @@ def main():
         siplist = []
         siplist += get_iiplist(None, st, ed, pattern_func_maillog_v2, default_path=maillog_default)
         siplist += get_iiplist(None, st, ed, pattern_func_sshd, default_path=authlog_default)
-        siplist += get_iiplist(None, st, ed, pattern_func_web, default_path=syslog_default)
+        siplist += get_iiplist(None, st, ed, pattern_func_web, default_path=web_log_default)
 
     if args.list:
         blklst = get_blocklist_ufw()
