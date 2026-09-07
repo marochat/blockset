@@ -173,6 +173,87 @@ def query_entry(session, api_key, entry, max_age_days, timeout):
     return result
 
 
+def check_entries(entries, api_key, cache, cache_file, cache_days, max_age_days, sleep, timeout, max_calls=None, session=None):
+    """entries（ipv4adrset互換：.msk/.ips属性と__str__を持つオブジェクト）のリストを
+    AbuseIPDBに問い合わせ、(results, calls_made, cache_hits, errors) を返す。
+    results は (key, msk, info) のタプルのリスト（キャッシュ流用分も含む）。
+    blockset.py向け（全ブロックリスト対象）・blockset2.py向け（-s上位N件の候補のみ）の
+    両方から共通ロジックとして呼ばれる。"""
+    session = session or requests.Session()
+    results = []
+    calls_made = 0
+    cache_hits = 0
+    errors = []
+
+    for entry in entries:
+        key = str(entry)
+        cached = cache.get(key)
+        if cached and is_fresh(cached, cache_days):
+            results.append((key, entry.msk, cached))
+            cache_hits += 1
+            continue
+
+        if max_calls is not None and calls_made >= max_calls:
+            if cached:
+                results.append((key, entry.msk, cached))
+                cache_hits += 1
+            else:
+                errors.append("%s : 呼び出し上限のためスキップ（未チェック）" % key)
+            continue
+
+        try:
+            info = query_entry(session, api_key, entry, max_age_days, timeout)
+        except requests.exceptions.HTTPError as e:
+            code = e.response.status_code if e.response is not None else "?"
+            errors.append("%s : APIエラー(HTTP %s)" % (key, code))
+            if code == 429:
+                errors.append("レート制限(429)を検出したため以降のチェックを打ち切ります")
+                break
+            if cached:
+                results.append((key, entry.msk, cached))
+            continue
+        except requests.exceptions.RequestException as e:
+            errors.append("%s : 通信エラー(%s)" % (key, e))
+            if cached:
+                results.append((key, entry.msk, cached))
+            continue
+
+        info["checked_at"] = datetime.now(timezone.utc).isoformat()
+        cache[key] = info
+        results.append((key, entry.msk, info))
+        calls_made += 1
+        save_cache(cache_file, cache)  # 途中失敗してもここまでの分は残す
+        time.sleep(sleep)
+
+    return results, calls_made, cache_hits, errors
+
+
+def print_table(results, min_score=0):
+    """(key, msk, info) タプルのリストをスコア降順の表として表示する。"""
+    results = [r for r in results if r[2]["score"] >= min_score]
+    results.sort(key=lambda r: r[2]["score"], reverse=True)
+
+    print(
+        "%-18s %5s %-4s %-6s %-30s %-10s %s"
+        % ("エントリ", "score", "国", "報告数", "ISP", "最終報告", "備考")
+    )
+    print("-" * 110)
+    for key, msk, info in results:
+        print(
+            "%-18s %5d %-4s %-6d %-30s %-10s %s"
+            % (
+                key,
+                info["score"],
+                info["country"],
+                info["total_reports"],
+                (info["isp"] or "-")[:30],
+                (info["last_reported"] or "-")[:10],
+                info["note"],
+            )
+        )
+    print("-" * 110)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="blockset.pyのufwブロックリストをAbuseIPDBで悪質度チェックし、スコア降順で表示する（判定・変更は行わない）"
@@ -203,75 +284,19 @@ def main():
 
     cache = {} if args.no_cache else load_cache(args.cache_file)
 
-    session = requests.Session()
-    results = []
-    calls_made = 0
-    cache_hits = 0
-    errors = []
-
-    for entry in targets:
-        key = str(entry)
-        cached = cache.get(key)
-        if cached and is_fresh(cached, args.cache_days):
-            results.append((key, entry.msk, cached))
-            cache_hits += 1
-            continue
-
-        if args.max_calls is not None and calls_made >= args.max_calls:
-            if cached:
-                results.append((key, entry.msk, cached))
-                cache_hits += 1
-            else:
-                errors.append("%s : --max-calls上限のためスキップ（未チェック）" % key)
-            continue
-
-        try:
-            info = query_entry(session, api_key, entry, args.max_age_days, args.timeout)
-        except requests.exceptions.HTTPError as e:
-            code = e.response.status_code if e.response is not None else "?"
-            errors.append("%s : APIエラー(HTTP %s)" % (key, code))
-            if code == 429:
-                errors.append("レート制限(429)を検出したため以降のチェックを打ち切ります")
-                break
-            if cached:
-                results.append((key, entry.msk, cached))
-            continue
-        except requests.exceptions.RequestException as e:
-            errors.append("%s : 通信エラー(%s)" % (key, e))
-            if cached:
-                results.append((key, entry.msk, cached))
-            continue
-
-        info["checked_at"] = datetime.now(timezone.utc).isoformat()
-        cache[key] = info
-        results.append((key, entry.msk, info))
-        calls_made += 1
-        save_cache(args.cache_file, cache)  # 途中失敗してもここまでの分は残す
-        time.sleep(args.sleep)
-
-    results = [r for r in results if r[2]["score"] >= args.min_score]
-    results.sort(key=lambda r: r[2]["score"], reverse=True)
-
-    print(
-        "%-18s %5s %-4s %-6s %-30s %-10s %s"
-        % ("エントリ", "score", "国", "報告数", "ISP", "最終報告", "備考")
+    results, calls_made, cache_hits, errors = check_entries(
+        targets,
+        api_key,
+        cache,
+        cache_file=args.cache_file,
+        cache_days=args.cache_days,
+        max_age_days=args.max_age_days,
+        sleep=args.sleep,
+        timeout=args.timeout,
+        max_calls=args.max_calls,
     )
-    print("-" * 110)
-    for key, msk, info in results:
-        print(
-            "%-18s %5d %-4s %-6d %-30s %-10s %s"
-            % (
-                key,
-                info["score"],
-                info["country"],
-                info["total_reports"],
-                (info["isp"] or "-")[:30],
-                (info["last_reported"] or "-")[:10],
-                info["note"],
-            )
-        )
 
-    print("-" * 110)
+    print_table(results, min_score=args.min_score)
     print(
         "対象 %d件（ホワイトリスト除外 %d件）／ 今回API呼び出し %d回 ／ キャッシュ流用 %d件"
         % (len(targets), skipped, calls_made, cache_hits)

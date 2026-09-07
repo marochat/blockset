@@ -402,6 +402,9 @@ def main():
     parser.add_argument('-a', '--address', type=ipv4adr, help='individually address entry to blacklist')
     parser.add_argument('-r', '--remove', type=ipv4adr, help='remove address entry from blacklist')
     parser.add_argument('-D', '--days', type=int, help='days of collection', default=1)
+    parser.add_argument('-s', '--search', type=int, metavar='NUM',
+                         help='出現回数上位NUM件の新規候補についてAbuseIPDBで悪質度を確認し、'
+                              'New record表示に併記する（abuseipdb_check.pyのkey-file/cache-fileを共用）')
 
     args = parser.parse_args()
 
@@ -469,12 +472,40 @@ def main():
     iplist = list(filter(lambda ip: ip not in blklst, iplist))
     iplist.sort(key = lambda x: x.ips)
 
+    # -s/--search: 出現回数上位NUM件についてAbuseIPDBの悪質度を確認する
+    # （この時点のiplistはログ由来の候補なので全件/32、str(x)がそのままIP文字列になる）。
+    # BAN判定には使わない、New record表示に添えるだけの参考情報。
+    # ホワイトリストIP（自分の固定IP等）は先に除いてから上位を選ぶ
+    # （既に安全と分かっているものにAPI枠を無駄使いしないため）。
+    abuse_info = {}
+    if args.search:
+        search_pool = [x for x in iplist if str(x) not in exclusions]
+        top_candidates = sorted(search_pool, key=lambda x: items[str(x)], reverse=True)[:args.search]
+        if top_candidates:
+            from abuseipdb_check import (
+                load_api_key, load_cache, save_cache, check_entries,
+                DEFAULT_KEY_FILE, DEFAULT_CACHE_FILE,
+            )
+            abuse_key = load_api_key(DEFAULT_KEY_FILE)
+            abuse_cache = load_cache(DEFAULT_CACHE_FILE)
+            results, calls_made, cache_hits, ab_errors = check_entries(
+                top_candidates, abuse_key, abuse_cache, cache_file=DEFAULT_CACHE_FILE,
+                cache_days=7, max_age_days=90, sleep=1.0, timeout=10.0)
+            for key, msk, info in results:
+                abuse_info[key] = info
+            for e in ab_errors:
+                logger.warning(e)
+            logger.info('AbuseIPDB確認: 出現回数上位%d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
+                         % (len(top_candidates), calls_made, cache_hits))
+
     # 新規分を表示
     for k in iplist:
         s = '.'.join(map(lambda i: str(i), k.ips))
         exclude = True if str(k) in exclusions else False
         if not args.orderck:
-            logger.info('New record : %s (%d)%s' % (s, items[s],  "" if exclude == False else " exclusion"))
+            info = abuse_info.get(s)
+            abuse_suffix = ' [AbuseIPDB score=%d 国=%s 報告=%d]' % (info['score'], info['country'], info['total_reports']) if info else ''
+            logger.info('New record : %s (%d)%s%s' % (s, items[s],  "" if exclude == False else " exclusion", abuse_suffix))
 
     # 除外処理
     iplist = [x for x in iplist if str(x) not in exclusions]
