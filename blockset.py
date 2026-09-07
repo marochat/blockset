@@ -1,13 +1,11 @@
-#!/usr/bin/python
+#!/usr/bin/python3
 # -*- coding: utf-8 -*-
 
 import sys,os,glob
 import argparse
 import re
 import numpy as np
-#import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta, tzinfo
-from lxml import etree as ET
 import subprocess
 # logrottateのgzipファイルに対応するため
 import gzip
@@ -24,11 +22,14 @@ logger.setLevel(loggerLevel)
 logger.addHandler(handler)
 logger.propagate = False
 
-exclusions = ['180.200.119.233']
+# ホワイトリストIPは before.rules 側（blacklist-ipset区間の外側にある
+# "-A ufw-before-input -s <IP> -j ACCEPT" 行）を唯一の管理場所とし、
+# ここではハードコードしない（2026-09-05、二重定義の一本化）。
+# main() 冒頭で get_whitelist_ufw() の結果を代入する。
+exclusions = []
 
 maillog_default = "/var/log/mail.log"
 
-ipset_file = "blocklist.xml"
 ipset_ufw = "/etc/ufw/before.rules"
 ipset_start_line = "blacklist-ipset-S"
 ipset_end_line = "blacklist-ipset-E"
@@ -62,7 +63,7 @@ class ipv4adrset:
             self.ips = []
             self.msk = 32
         else:
-            res = re.match('^([0-9\.]+)\/([0-9]+)$', line)
+            res = re.match(r'^([0-9.]+)/([0-9]+)$', line)
             (ip, msk0) = (res.group(1), res.group(2)) if res else (line, 32)
             self.ips = [int(n) for n in ip.split('.')]
             self.msk = int(msk0)
@@ -109,9 +110,9 @@ def readfile_info(readfunc):
 
 # mail.log から不正アクセスらしいIPアドレスを、リストに追加して返す
 def pattern_func_maillog(lst, line):
-    if res := re.search('^.+ postfix.+disconnect.+\[([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\].*(auth|starttls).* commands=[0-9]+/[0-9]+$', line):
+    if res := re.search(r'^.+ postfix.+disconnect.+\[([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\].*(auth|starttls).* commands=[0-9]+/[0-9]+$', line):
         lst.append(res.group(1))
-    if res := re.match('SSL_accept .+\[([0-9.]+)\]', line):
+    if res := re.match(r'SSL_accept .+\[([0-9.]+)\]', line):
         lst.append(res.group(1))
     return lst
 
@@ -128,7 +129,7 @@ def get_iiplist(lfile, st, ed, pattern_func):
     for logfile in mlogs:
         logger.info(logfile)
         try:
-            with open(logfile, 'r', encoding='utf-8') if not re.search('\.gz$', logfile) else gzip.open(logfile, 'rt') as fh:
+            with open(logfile, 'r', encoding='utf-8') if not re.search(r'\.gz$', logfile) else gzip.open(logfile, 'rt') as fh:
                 for line in map(lambda ln: ln.rstrip('\n'), fh):
                     lst = pattern_func(lst, line)
         except FileNotFoundError:
@@ -159,6 +160,33 @@ def get_blocklist_ufw():
         logger.error('can\'t read %s, please run as superuser!' % (ipset_ufw))
         exit('permisson errro')
     return blist
+
+# ホワイトリスト（除外IP）を before.rules から読み取る。
+# blacklist-ipset区間の外側にある "-A ufw-before-input -s <IP> -j ACCEPT" 行が対象
+# （区間内側はblockset.py自身が書くauto-blocklist行なので除外）。
+# ufwのALLOWルールと同じ行を読むことで、ホワイトリストIPの定義場所を一本化している。
+def get_whitelist_ufw():
+    wlist = []
+    in_blocklist = False
+    try:
+        with open(ipset_ufw, 'r', encoding='utf-8') as fi:
+            for line in fi:
+                if re.search(ipset_start_line, line):
+                    in_blocklist = True
+                    continue
+                if re.search(ipset_end_line, line):
+                    in_blocklist = False
+                    continue
+                if in_blocklist:
+                    continue
+                res = re.match(r'^-A ufw-before-input -s ([0-9./]+) -j ACCEPT', line)
+                if res:
+                    wlist.append(res.group(1))
+    except FileNotFoundError:
+        logger.warning('%s not found, whitelist is empty' % (ipset_ufw))
+    except PermissionError:
+        logger.warning('can\'t read %s, whitelist is empty (run as superuser)' % (ipset_ufw))
+    return wlist
 
 # IPアドレスオーダーチェック　変数チェック用デコレータ
 def oderck_argck(orderck_func):
@@ -258,6 +286,9 @@ def main():
         logger.info('mask bits : %s' % str(args.orderck[0])) 
         logger.info('count     : %s' % str(args.orderck[1])) 
 
+    global exclusions
+    exclusions = get_whitelist_ufw()
+
     now = datetime.now(tz_jst)
     st = (now - timedelta(days=args.days))
     ed = now
@@ -287,10 +318,6 @@ def main():
 
     #一定数(5)以上の出現回数の物のみの IPV4アドレスリストを作成する
     iplist = list(map(lambda t: ipv4adrset(t[0]), filter(lambda t: t[1] >= args.count, items.items())))
-
-    # firewall ipsetsのblocklist.xmlを解析する
-    #tree = ET.parse(ipset_file)
-    #root = tree.getroot()
 
     # 設定中のブロックリスト
     blklst = get_blocklist_ufw()
