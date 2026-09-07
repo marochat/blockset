@@ -427,7 +427,19 @@ def main():
     st = (now - timedelta(days=args.days))
     ed = now
 
-    if args.logfile:
+    if args.address or args.remove:
+        # -a/-rは特定の1アドレスだけを対象にした単発の手動メンテナンス操作。
+        # ログスキャンを実行して自然検出候補まで一緒に混ぜてしまうと、
+        # 「-aで指定した1件のつもりが、その時点で閾値超えしていた別のIPまで
+        # 同時にblocklistへ登録される」という意図しない副作用になる
+        # （mail.logのみを見ていたblockset.py本体では検出頻度が低く目立たなかったが、
+        # 3系統・広範囲パターンのblockset2.pyでは閾値超えの候補がほぼ常時存在するため
+        # 実害として顕在化した。2026-09-07、実機再現の上で修正）。
+        # そのためログスキャン自体を行わず、指定アドレスの追加/削除だけに限定する。
+        if args.logfile:
+            logger.warning('-a/-rが指定されているため、logfile指定(%s)は無視されます' % args.logfile)
+        siplist = []
+    elif args.logfile:
         # ファイルを明示指定した場合は種類を判別せず全パターンをまとめて適用する
         # （過去ログの再生・特定ファイルでの検証用途）
         siplist = get_iiplist(args.logfile, st, ed, pattern_func_all)
