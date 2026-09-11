@@ -64,6 +64,10 @@ import subprocess
 import gzip
 
 from logging import getLogger, StreamHandler, DEBUG, INFO
+# check_entries()内のtqdmプログレスバーが表示されている間にlogger出力が発生すると
+# バーの表示が崩れて残骸が残ることがあるため、logging_redirect_tqdmで両者を協調させる
+# （2026-09-11、実機での見づらさの指摘を受けて追加）。
+from tqdm.contrib.logging import logging_redirect_tqdm
 
 loggerLevel = INFO
 
@@ -443,11 +447,12 @@ def find_whitelist_candidates(cache_days=7, min_age_days=365):
 
     api_key = load_api_key(DEFAULT_KEY_FILE)
     cache = load_cache(DEFAULT_CACHE_FILE)
-    results, calls_made, cache_hits, errors = check_entries(
-        to_check, api_key, cache, cache_file=DEFAULT_CACHE_FILE,
-        cache_days=cache_days, max_age_days=min_age_days, sleep=1.0, timeout=10.0)
-    logger.info('AbuseIPDB確認(-y): %d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
-                 % (len(to_check), calls_made, cache_hits))
+    with logging_redirect_tqdm(loggers=[logger]):
+        results, calls_made, cache_hits, errors = check_entries(
+            to_check, api_key, cache, cache_file=DEFAULT_CACHE_FILE,
+            cache_days=cache_days, max_age_days=min_age_days, sleep=1.0, timeout=10.0)
+        logger.info('AbuseIPDB確認(-y): %d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
+                     % (len(to_check), calls_made, cache_hits))
 
     eligible = []
     for key, msk, info in results:
@@ -716,14 +721,15 @@ def main():
             )
             gray_key = load_api_key(DEFAULT_KEY_FILE)
             gray_cache = load_cache(DEFAULT_CACHE_FILE)
-            gray_results, gray_calls, gray_hits, gray_errors = check_entries(
-                [ipv4adrset(ip) for ip in gray_candidates], gray_key, gray_cache,
-                cache_file=DEFAULT_CACHE_FILE, cache_days=7, max_age_days=90,
-                sleep=1.0, timeout=10.0)
-            for e in gray_errors:
-                logger.warning(e)
-            logger.info('404グレーゾーンAbuseIPDB確認: %d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
-                         % (len(gray_candidates), gray_calls, gray_hits))
+            with logging_redirect_tqdm(loggers=[logger]):
+                gray_results, gray_calls, gray_hits, gray_errors = check_entries(
+                    [ipv4adrset(ip) for ip in gray_candidates], gray_key, gray_cache,
+                    cache_file=DEFAULT_CACHE_FILE, cache_days=7, max_age_days=90,
+                    sleep=1.0, timeout=10.0)
+                for e in gray_errors:
+                    logger.warning(e)
+                logger.info('404グレーゾーンAbuseIPDB確認: %d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
+                             % (len(gray_candidates), gray_calls, gray_hits))
             for key, msk, info in gray_results:
                 abuse_info[key] = info
                 if info['score'] >= args.gray_score:
@@ -755,15 +761,16 @@ def main():
             )
             abuse_key = load_api_key(DEFAULT_KEY_FILE)
             abuse_cache = load_cache(DEFAULT_CACHE_FILE)
-            results, calls_made, cache_hits, ab_errors = check_entries(
-                top_candidates, abuse_key, abuse_cache, cache_file=DEFAULT_CACHE_FILE,
-                cache_days=7, max_age_days=90, sleep=1.0, timeout=10.0)
-            for key, msk, info in results:
-                abuse_info[key] = info
-            for e in ab_errors:
-                logger.warning(e)
-            logger.info('AbuseIPDB確認: 出現回数上位%d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
-                         % (len(top_candidates), calls_made, cache_hits))
+            with logging_redirect_tqdm(loggers=[logger]):
+                results, calls_made, cache_hits, ab_errors = check_entries(
+                    top_candidates, abuse_key, abuse_cache, cache_file=DEFAULT_CACHE_FILE,
+                    cache_days=7, max_age_days=90, sleep=1.0, timeout=10.0)
+                for key, msk, info in results:
+                    abuse_info[key] = info
+                for e in ab_errors:
+                    logger.warning(e)
+                logger.info('AbuseIPDB確認: 出現回数上位%d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
+                             % (len(top_candidates), calls_made, cache_hits))
 
     # 新規分を表示
     for k in iplist:

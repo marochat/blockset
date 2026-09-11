@@ -204,7 +204,10 @@ def check_entries(entries, api_key, cache, cache_file, cache_days, max_age_days,
     cache_hits = 0
     errors = []
 
-    bar = tqdm(entries, unit="件", disable=not sys.stderr.isatty())
+    # leave=False：完了後にバーの行を残さずクリアする。バーの残骸が後続のログ出力
+    # （呼び出し元のlogger.info等）と混ざって見づらくなるのを防ぐため
+    # （2026-09-11、実機での見づらさの指摘を受けて追加）。
+    bar = tqdm(entries, unit="件", disable=not sys.stderr.isatty(), leave=False)
     for entry in bar:
         key = str(entry)
         bar.set_description(key)
