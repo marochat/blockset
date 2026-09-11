@@ -173,19 +173,37 @@ def query_entry(session, api_key, entry, max_age_days, timeout):
     return result
 
 
+def persist_entry(cache_file, key, info):
+    """1件分の結果をディスク上のキャッシュファイルへマージ保存する。
+    check_entries()に渡された in-memory の cache dict をそのまま丸ごと
+    save_cache()していた旧実装は、--no-cache（inメモリのcacheを空dictで
+    開始する）の実行中に他プロセスが更新した分や、これまで蓄積されていた
+    古いエントリを毎回まるごと上書き消去してしまっていた（--no-cache実行を
+    Ctrl+C等で中断すると、その時点までに新規取得した分だけが残り、
+    それ以外の既存キャッシュが失われる）。書き込み直前にディスクの最新
+    内容を読み直してから1件だけ差分マージすることで、この上書き消去と
+    複数プロセス同時実行時の競合を避ける。"""
+    disk_cache = load_cache(cache_file)
+    disk_cache[key] = info
+    save_cache(cache_file, disk_cache)
+
+
 def check_entries(entries, api_key, cache, cache_file, cache_days, max_age_days, sleep, timeout, max_calls=None, session=None):
     """entries（ipv4adrset互換：.msk/.ips属性と__str__を持つオブジェクト）のリストを
     AbuseIPDBに問い合わせ、(results, calls_made, cache_hits, errors) を返す。
     results は (key, msk, info) のタプルのリスト（キャッシュ流用分も含む）。
     blockset.py向け（全ブロックリスト対象）・blockset2.py向け（-s上位N件の候補のみ）の
-    両方から共通ロジックとして呼ばれる。"""
+    両方から共通ロジックとして呼ばれる。
+    新規API呼び出し1件ごとに進捗をstderrへ出す（デフォルトsleep=1秒の直列処理のため、
+    件数が多いと無出力のまま数分かかり、動いていないように見えるのを防ぐため）。"""
     session = session or requests.Session()
     results = []
     calls_made = 0
     cache_hits = 0
     errors = []
+    total = len(entries)
 
-    for entry in entries:
+    for i, entry in enumerate(entries, 1):
         key = str(entry)
         cached = cache.get(key)
         if cached and is_fresh(cached, cache_days):
@@ -200,6 +218,8 @@ def check_entries(entries, api_key, cache, cache_file, cache_days, max_age_days,
             else:
                 errors.append("%s : 呼び出し上限のためスキップ（未チェック）" % key)
             continue
+
+        print("[%d/%d] %s をAbuseIPDBに問い合わせ中..." % (i, total, key), file=sys.stderr)
 
         try:
             info = query_entry(session, api_key, entry, max_age_days, timeout)
@@ -222,7 +242,7 @@ def check_entries(entries, api_key, cache, cache_file, cache_days, max_age_days,
         cache[key] = info
         results.append((key, entry.msk, info))
         calls_made += 1
-        save_cache(cache_file, cache)  # 途中失敗してもここまでの分は残す
+        persist_entry(cache_file, key, info)  # 途中失敗・中断してもここまでの分は残す
         time.sleep(sleep)
 
     return results, calls_made, cache_hits, errors
