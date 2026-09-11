@@ -557,7 +557,15 @@ def main():
                               '404はブラウザの自動リクエストや自サイト側の壊れたアセット参照でも'
                               '自然発生し他の検知パターンより弱い証拠のため、--countより高めの'
                               '既定値にしている（2026-09-11、正規利用の誤ブロックを受けて分離）。',
-                         default=30)
+                         default=100)
+    parser.add_argument('-G', '--gray-score', type=int, metavar='SCORE',
+                         help='404単独検知が--count以上--count-404未満（グレーゾーン）のIPを'
+                              'AbuseIPDBに照会し、このscore以上ならローカル閾値未達でも'
+                              'ブロック候補に含める（既定50）。ローカル証拠だけでは弱い404を、'
+                              '外部レピュテーションで補強判定するための仕組み。'
+                              'APIキー未設定・通信エラー時は安全側に倒し、グレーゾーンは'
+                              '見送る（ツール自体は止めない）。',
+                         default=50)
     parser.add_argument('-a', '--address', type=ipv4adr, help='individually address entry to blacklist')
     parser.add_argument('-r', '--remove', type=ipv4adr, help='remove address entry from blacklist')
     parser.add_argument('-D', '--days', type=int, help='days of collection', default=1)
@@ -682,16 +690,49 @@ def main():
     #一定数(5)以上の出現回数の物のみの IPV4アドレスリストを作成する
     iplist = list(map(lambda t: ipv4adrset(t[0]), filter(lambda t: t[1] >= args.count, items.items())))
 
-    # 404単独検知は--count-404（既定30、--countより高め）を適用し、iplistへ合流する。
+    # 設定中のブロックリスト（グレーゾーン判定でも「既にブロック済みか」を使うため先に取得する）
+    blklst = get_blocklist_ufw()
+    newips = list(map(lambda x: str(x), blklst))
+
+    # 404単独検知は--count-404（既定100、--countより高め）を適用し、iplistへ合流する。
     # 表示用の出現回数（items[s]）が参照できるよう、404のみでitemsに無いキーを補完する。
     iplist404 = list(map(lambda t: ipv4adrset(t[0]), filter(lambda t: t[1] >= args.count_404, items404.items())))
     for k, v in items404.items():
         items.setdefault(k, v)
-    iplist += [x for x in iplist404 if x not in iplist]
 
-    # 設定中のブロックリスト
-    blklst = get_blocklist_ufw()
-    newips = list(map(lambda x: str(x), blklst))
+    # 404グレーゾーン（--count以上--count-404未満）はAbuseIPDBのscoreで補強判定する。
+    # ローカル証拠（404）だけでは弱く、正規利用の積み重ねでも誤って閾値に達しうる
+    # （2026-09-11の実機インシデント参照）ため、閾値未達のままでは見送り、
+    # 外部レピュテーションで確認できたものだけを早期ブロック対象に加える。
+    abuse_info = {}
+    gray_candidates = [ip for ip, cnt in items404.items()
+                        if args.count <= cnt < args.count_404
+                        and ip not in exclusions and ip not in newips]
+    if gray_candidates:
+        try:
+            from abuseipdb_check import (
+                load_api_key, load_cache, check_entries,
+                DEFAULT_KEY_FILE, DEFAULT_CACHE_FILE,
+            )
+            gray_key = load_api_key(DEFAULT_KEY_FILE)
+            gray_cache = load_cache(DEFAULT_CACHE_FILE)
+            gray_results, gray_calls, gray_hits, gray_errors = check_entries(
+                [ipv4adrset(ip) for ip in gray_candidates], gray_key, gray_cache,
+                cache_file=DEFAULT_CACHE_FILE, cache_days=7, max_age_days=90,
+                sleep=1.0, timeout=10.0)
+            for e in gray_errors:
+                logger.warning(e)
+            logger.info('404グレーゾーンAbuseIPDB確認: %d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
+                         % (len(gray_candidates), gray_calls, gray_hits))
+            for key, msk, info in gray_results:
+                abuse_info[key] = info
+                if info['score'] >= args.gray_score:
+                    iplist404.append(ipv4adrset(key))
+        except SystemExit:
+            logger.warning('AbuseIPDBのAPIキーが利用できないため、404グレーゾーン(%d件)の'
+                            '補強判定はスキップします（安全側に倒し未ブロック）' % len(gray_candidates))
+
+    iplist += [x for x in iplist404 if x not in iplist]
 
     # 今回登場したblocklist候補を登録済でないものに絞る
     iplist = list(filter(lambda ip: ip not in blklst, iplist))
@@ -702,7 +743,8 @@ def main():
     # BAN判定には使わない、New record表示に添えるだけの参考情報。
     # ホワイトリストIP（自分の固定IP等）は先に除いてから上位を選ぶ
     # （既に安全と分かっているものにAPI枠を無駄使いしないため）。
-    abuse_info = {}
+    # abuse_infoは404グレーゾーン判定（上記）で既に一部埋まっている場合があるため、
+    # ここではリセットせず追記する。
     if args.search:
         search_pool = [x for x in iplist if str(x) not in exclusions]
         top_candidates = sorted(search_pool, key=lambda x: items[str(x)], reverse=True)[:args.search]
