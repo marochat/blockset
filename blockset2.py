@@ -410,7 +410,7 @@ def get_local_detected_ips():
         detected.update(get_iiplist(None, st, now, pattern_func, default_path=path))
     return detected, spans
 
-def find_whitelist_candidates(cache_days=7, min_age_days=365):
+def find_whitelist_candidates(cache_days=7, min_age_days=60):
     """blocklist中から解除候補を選ぶ。
     対象は /24 以下（msk>=24）のエントリのみ：/16・/20はAbuseIPDBの
     check-block(/24までしか対応しない)では代表アドレス1点しか確認できず、
@@ -418,12 +418,15 @@ def find_whitelist_candidates(cache_days=7, min_age_days=365):
     条件（該当エントリのmskにより判定内容が変わる。詳細はコメント参照）：
       - 当ホストの現存ログ全期間で検知が1回も無いこと（get_local_detected_ips）
       - AbuseIPDBでscore=0 かつ 期間内report=0であること
-      - /32のみ：最終報告(lastReportedAt)がmin_age_days（既定365日）以上前、
+      - /32のみ：最終報告(lastReportedAt)がmin_age_days（既定60日）以上前、
         または報告自体が一度も無いこと。
-        /24はAbuseIPDB無料枠のcheck-block API上限(30日, FREE_TIER_CHECK_BLOCK_MAX_AGE)
-        により「直近30日に範囲内の被報告なし」までしか確認できず、
-        「1年以上前」を検証する手段が無いためこの条件は適用しない
-        （代わりに結果へその旨を注記する）。
+        当初は365日にしていたが、/24側がAbuseIPDB無料枠のcheck-block API上限
+        (30日, FREE_TIER_CHECK_BLOCK_MAX_AGE)により実質30日基準にしかできない
+        非対称さ（/32だけ極端に長く残り続ける）が気になったため、2026-09-11に
+        60日へ短縮した（365日と30日の折衷。/24と完全に同じ30日にはせず、
+        「1ヶ月静かならもう来ない」と決め切るには一段階の余裕を残す趣旨）。
+        /24側は変わらず、この日数条件自体を適用しない（check-block API上限のため
+        検証不能。代わりに結果へその旨を注記する）。
     戻り値: (eligible, skipped_wide, spans, errors)
       eligible: [(key, msk, info, note), ...]
     """
