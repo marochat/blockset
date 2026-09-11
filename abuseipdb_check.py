@@ -34,6 +34,7 @@ import argparse
 from datetime import datetime, timezone
 
 import requests
+from tqdm import tqdm
 
 from blockset import get_blocklist_ufw, get_whitelist_ufw, ipv4adrset
 
@@ -194,17 +195,19 @@ def check_entries(entries, api_key, cache, cache_file, cache_days, max_age_days,
     results は (key, msk, info) のタプルのリスト（キャッシュ流用分も含む）。
     blockset.py向け（全ブロックリスト対象）・blockset2.py向け（-s上位N件の候補のみ）の
     両方から共通ロジックとして呼ばれる。
-    新規API呼び出し1件ごとに進捗をstderrへ出す（デフォルトsleep=1秒の直列処理のため、
-    件数が多いと無出力のまま数分かかり、動いていないように見えるのを防ぐため）。"""
+    進捗はtqdmのプログレスバーで表示する（デフォルトsleep=1秒の直列処理のため、
+    件数が多いと無出力のまま数分かかり、動いていないように見えるのを防ぐため）。
+    エラー・警告はバーを崩さないようtqdm.write()で出す。"""
     session = session or requests.Session()
     results = []
     calls_made = 0
     cache_hits = 0
     errors = []
-    total = len(entries)
 
-    for i, entry in enumerate(entries, 1):
+    bar = tqdm(entries, unit="件", disable=not sys.stderr.isatty())
+    for entry in bar:
         key = str(entry)
+        bar.set_description(key)
         cached = cache.get(key)
         if cached and is_fresh(cached, cache_days):
             results.append((key, entry.msk, cached))
@@ -219,8 +222,6 @@ def check_entries(entries, api_key, cache, cache_file, cache_days, max_age_days,
                 errors.append("%s : 呼び出し上限のためスキップ（未チェック）" % key)
             continue
 
-        print("[%d/%d] %s をAbuseIPDBに問い合わせ中..." % (i, total, key), file=sys.stderr)
-
         try:
             info = query_entry(session, api_key, entry, max_age_days, timeout)
         except requests.exceptions.HTTPError as e:
@@ -228,12 +229,16 @@ def check_entries(entries, api_key, cache, cache_file, cache_days, max_age_days,
             errors.append("%s : APIエラー(HTTP %s)" % (key, code))
             if code == 429:
                 errors.append("レート制限(429)を検出したため以降のチェックを打ち切ります")
+                tqdm.write(errors[-2])
+                tqdm.write(errors[-1])
                 break
+            tqdm.write(errors[-1])
             if cached:
                 results.append((key, entry.msk, cached))
             continue
         except requests.exceptions.RequestException as e:
             errors.append("%s : 通信エラー(%s)" % (key, e))
+            tqdm.write(errors[-1])
             if cached:
                 results.append((key, entry.msk, cached))
             continue
@@ -244,6 +249,7 @@ def check_entries(entries, api_key, cache, cache_file, cache_days, max_age_days,
         calls_made += 1
         persist_entry(cache_file, key, info)  # 途中失敗・中断してもここまでの分は残す
         time.sleep(sleep)
+    bar.close()
 
     return results, calls_made, cache_hits, errors
 
