@@ -335,6 +335,113 @@ def get_whitelist_ufw():
         logger.warning('can\'t read %s, whitelist is empty (run as superuser)' % (ipset_ufw))
     return wlist
 
+# ---- ここから -y（活動停止エントリの解除候補提示）関連 ----
+# 対象ログ(mail.log/auth.log/web_log)ごとの検知用パターン関数の対応表。
+# -yでは検知件数の閾値(--count)は使わず、1回でも検知があれば「当ホストで
+# まだ活動あり」として解除候補から除外する（閾値以下だからといって完全に
+# 無害とは言えないため、解除判定は閾値なしの厳しい側に倒す）。
+_WHITELIST_LOG_SOURCES = [
+    (maillog_default, pattern_func_maillog_v2),
+    (authlog_default, pattern_func_sshd),
+    (web_log_default, pattern_func_web),
+]
+
+def get_available_log_span_days(default_path):
+    """default_path*で実際に残っているログ世代（logrotateの.gz含む）のうち
+    最古のmtimeから現在までの経過日数を返す。ログ源ごとに保持設定
+    （weekly*4 vs daily*14等）が違うため、"-D30相当"を名乗るために
+    実際に何日分確認できたかを算出し、結果表示で明記するのに使う。
+    ファイルが1つも無ければ0を返す。"""
+    files = glob.glob(default_path + '*')
+    if not files:
+        return 0.0
+    oldest = min(os.path.getmtime(f) for f in files)
+    return (datetime.now().timestamp() - oldest) / 86400
+
+def get_local_detected_ips():
+    """3系統ログの現存する全世代を走査し、閾値を問わず1回でも検知パターンに
+    マッチしたIPアドレスの集合と、ログ源ごとの実確認日数(get_available_log_span_days)
+    を返す。-D引数には依存せず、実際にディスク上に残っている範囲を丸ごと見る
+    （-D30を指定しても物理的に30日分残っていないログ源があるため）。"""
+    detected = set()
+    spans = {}
+    now = datetime.now(tz_jst)
+    for path, pattern_func in _WHITELIST_LOG_SOURCES:
+        span_days = get_available_log_span_days(path)
+        spans[path] = span_days
+        # st を実際に残っている最古世代より前に設定し、現存する全ファイルを対象にする
+        st = now - timedelta(days=span_days + 1)
+        detected.update(get_iiplist(None, st, now, pattern_func, default_path=path))
+    return detected, spans
+
+def find_whitelist_candidates(cache_days=7, min_age_days=365):
+    """blocklist中から解除候補を選ぶ。
+    対象は /24 以下（msk>=24）のエントリのみ：/16・/20はAbuseIPDBの
+    check-block(/24までしか対応しない)では代表アドレス1点しか確認できず、
+    誤って範囲全体を解除する危険があるため対象外とする。
+    条件（該当エントリのmskにより判定内容が変わる。詳細はコメント参照）：
+      - 当ホストの現存ログ全期間で検知が1回も無いこと（get_local_detected_ips）
+      - AbuseIPDBでscore=0 かつ 期間内report=0であること
+      - /32のみ：最終報告(lastReportedAt)がmin_age_days（既定365日）以上前、
+        または報告自体が一度も無いこと。
+        /24はAbuseIPDB無料枠のcheck-block API上限(30日, FREE_TIER_CHECK_BLOCK_MAX_AGE)
+        により「直近30日に範囲内の被報告なし」までしか確認できず、
+        「1年以上前」を検証する手段が無いためこの条件は適用しない
+        （代わりに結果へその旨を注記する）。
+    戻り値: (eligible, skipped_wide, spans, errors)
+      eligible: [(key, msk, info, note), ...]
+    """
+    from abuseipdb_check import (
+        load_api_key, load_cache, check_entries,
+        DEFAULT_KEY_FILE, DEFAULT_CACHE_FILE, FREE_TIER_CHECK_BLOCK_MAX_AGE,
+    )
+
+    blklst = get_blocklist_ufw()
+    candidates = [e for e in blklst if e.msk >= 24]
+    skipped_wide = len(blklst) - len(candidates)
+
+    local_detected, spans = get_local_detected_ips()
+    locally_active = set()
+    for ip in local_detected:
+        adr = ipv4adrset(ip)
+        for e in candidates:
+            if adr == e:  # __eq__は狭い方のマスクで包含判定される
+                locally_active.add(str(e))
+    to_check = [e for e in candidates if str(e) not in locally_active]
+
+    api_key = load_api_key(DEFAULT_KEY_FILE)
+    cache = load_cache(DEFAULT_CACHE_FILE)
+    results, calls_made, cache_hits, errors = check_entries(
+        to_check, api_key, cache, cache_file=DEFAULT_CACHE_FILE,
+        cache_days=cache_days, max_age_days=min_age_days, sleep=1.0, timeout=10.0)
+    logger.info('AbuseIPDB確認(-y): %d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
+                 % (len(to_check), calls_made, cache_hits))
+
+    eligible = []
+    for key, msk, info in results:
+        if info["score"] != 0 or info["total_reports"] != 0:
+            continue
+        if msk == 32:
+            last = info.get("last_reported")
+            if last and last != "-":
+                try:
+                    age_days = (datetime.now(timezone.utc)
+                                - datetime.fromisoformat(last.replace("Z", "+00:00"))).days
+                except ValueError:
+                    age_days = None
+                if age_days is None or age_days < min_age_days:
+                    continue
+                note = "score0/report0、最終報告%sで%d日以上経過" % (last, min_age_days)
+            else:
+                note = "score0/report0、報告履歴なし"
+        else:
+            note = ("score0/report0（AbuseIPDB無料枠のためcheck-blockは直近%d日のみ確認、"
+                     "1年条件は判定不能のため未適用）" % FREE_TIER_CHECK_BLOCK_MAX_AGE)
+        eligible.append((key, msk, info, note))
+
+    return eligible, skipped_wide, spans, errors
+# ---- ここまで -y 関連 ----
+
 # IPアドレスオーダーチェック　変数チェック用デコレータ
 def oderck_argck(orderck_func):
     def wrapper(*arg):
@@ -419,6 +526,11 @@ def main():
     parser.add_argument('-s', '--search', type=int, metavar='NUM',
                          help='出現回数上位NUM件の新規候補についてAbuseIPDBで悪質度を確認し、'
                               'New record表示に併記する（abuseipdb_check.pyのkey-file/cache-fileを共用）')
+    parser.add_argument('-y', '--whitelist-check', action='store_true',
+                         help='blocklist中の/24以下のエントリについて、当ホストでの検知が現存ログ全期間で'
+                              '無く、かつAbuseIPDBでscore0/report0（/32はさらに最終報告1年以上前 or 無し）'
+                              'のものを解除候補として提示し、確認(y/N)後にblocklistから解除してufwを'
+                              '再起動する。-nと併用時は候補提示のみで解除は行わない。')
 
     args = parser.parse_args()
 
@@ -436,6 +548,36 @@ def main():
 
     global exclusions
     exclusions = get_whitelist_ufw()
+
+    if args.whitelist_check:
+        # -y: 独立した動作モード。通常のログスキャン(-D日数分の新規検知)とは
+        # 目的が違う（既存blocklistの中から解除できそうなものを探す）ため、
+        # 以降の共通ロジックには合流させずここで完結させる。
+        eligible, skipped_wide, spans, ab_errors = find_whitelist_candidates()
+        for e in ab_errors:
+            logger.warning(e)
+        logger.info('確認期間 mail.log/auth.log: 実質%.1f日 / Web層: 実質%.1f日 (それぞれのログの実際の保持日数)'
+                     % (spans.get(maillog_default, 0.0), spans.get(web_log_default, 0.0)))
+        logger.info('/16・/20など範囲全体を検証できないエントリ %d件は対象外' % skipped_wide)
+        if not eligible:
+            logger.info('解除候補なし')
+            exit(0)
+        print('解除候補 (%d件):' % len(eligible))
+        for key, msk, info, note in eligible:
+            print('  %-18s %s' % (key, note))
+        if args.none:
+            logger.info('Check only mode のため解除は行いません。')
+            exit(0)
+        ans = input('上記%d件をblocklistから解除してufwを再起動しますか？ [y/N]: ' % len(eligible))
+        if ans.strip().lower() != 'y':
+            print('中止しました。blocklistは変更していません。')
+            exit(0)
+        remove_keys = {key for key, _, _, _ in eligible}
+        blklst = get_blocklist_ufw()
+        newips = [str(x) for x in blklst if str(x) not in remove_keys]
+        set_blocklist_ufw(newips)
+        print('%d件を解除し、ufwを再起動しました。' % len(eligible))
+        exit(0)
 
     now = datetime.now(tz_jst)
     st = (now - timedelta(days=args.days))
