@@ -236,19 +236,51 @@ def pattern_func_sshd(lst, line):
 # downstream側の個別nginx（nginx_wp等）はremote_addrがnginx_root_container自身の
 # 内部IPに書き換わってしまうため対象外とし、実クライアントIPが残る
 # nginx_root_container側のログだけを見る。
-def pattern_func_web(lst, line):
+def pattern_func_web_login(lst, line):
+    """WordPressのログイン画面／XML-RPCへのPOST（総当たり・増幅攻撃の定番標的）を検知する。
+    ログイン成功（302リダイレクト）は除外する：総当たりは定義上ほぼ必ず失敗するはずで、
+    成功レスポンスは攻撃の証拠にならない。2026-09-11、正規の管理者ログイン（自分自身の
+    wp-adminログイン）が302込みで無条件カウントされ誤ブロックされた実機インシデントを
+    受けて分離・修正した（旧pattern_func_webでは成功/失敗を区別していなかった）。"""
     if 'nginx-root/nginx_root_container' not in line:
         return lst
     res = re.search(r'\S+ ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) \S+ \S+ \[[^\]]+\] "(POST|GET) ([^ "]+) HTTP/\S+" ([0-9]+)', line)
     if not res:
         return lst
     ip, method, path, status = res.group(1), res.group(2), res.group(3), res.group(4)
-    # WordPressのログイン画面／XML-RPCへのPOST（総当たり・増幅攻撃の定番標的）
-    if method == 'POST' and path.lower() in ('/wp-login.php', '/xmlrpc.php'):
+    if method == 'POST' and path.lower() in ('/wp-login.php', '/xmlrpc.php') and status != '302':
         lst.append(ip)
-    # 存在しないパスへの404多発 = 脆弱性スキャナーの典型的挙動
-    elif status == '404':
+    return lst
+
+def pattern_func_web_404(lst, line):
+    """存在しないパスへの404多発 = 脆弱性スキャナーの典型的挙動、を検知する。
+    ただし404はブラウザの自動リクエスト（apple-touch-icon.png等）、他サイト・
+    アプリ側の壊れた/古いアセット参照、未インストールのアプリへのクライアントの
+    定期ポーリング（Nextcloudクライアントがterms_of_serviceアプリの有無を確認する等）
+    でも自サイト側の事情で自然発生するため、他の検知パターンより弱い証拠として扱う。
+    呼び出し側（main()）でこのパターンだけ他より高い閾値（--count-404）を適用すること。
+    2026-09-11、正規ユーザーの通常利用（自サイト閲覧・Nextcloud同期・WP編集）で
+    自然発生した404の積み重ねだけで誤ブロックされた実機インシデントを受けて分離した。
+    本当は「自サイトが保有していて当然のパスの404」と「そもそも存在し得ないパスへの
+    404（スキャナー特有）」を区別できるのが理想だが、コンテンツ構成に依存し実装コストが
+    高いため、まずは閾値を上げることで対応する（将来的な改善候補）。"""
+    if 'nginx-root/nginx_root_container' not in line:
+        return lst
+    res = re.search(r'\S+ ([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) \S+ \S+ \[[^\]]+\] "(POST|GET) ([^ "]+) HTTP/\S+" ([0-9]+)', line)
+    if not res:
+        return lst
+    ip, method, path, status = res.group(1), res.group(2), res.group(3), res.group(4)
+    if status == '404':
         lst.append(ip)
+    return lst
+
+def pattern_func_web(lst, line):
+    """pattern_func_web_login + pattern_func_web_404 をまとめて呼ぶ統合版。
+    本番運用の閾値判定（main()内、404だけ閾値を分けたい箇所）ではなく、
+    -s（AbuseIPDB確認）やpattern_func_all（単一ログファイル指定時の検証用途）など
+    Web層をひとまとめの1パターンとして扱いたい箇所から使う。"""
+    lst = pattern_func_web_login(lst, line)
+    lst = pattern_func_web_404(lst, line)
     return lst
 
 # 単一ログファイルを明示指定した場合（テスト・過去ログの再生用途）に使う統合
@@ -519,7 +551,13 @@ def main():
     parser.add_argument('-u', '--update', action='store_true', help='blocklist update and restart firewall(ufw)')
     parser.add_argument('-l', '--list', action='store_true', help='display blocklist')
     parser.add_argument('-o', '--orderck', type=int_tuple, metavar='MASK,COUNT', help='ipset order ckeck')
-    parser.add_argument('-c', '--count', type=int, help='abuse count', default = 5)
+    parser.add_argument('-c', '--count', type=int, help='abuse count（Web層の404単独検知には適用されない。--count-404参照）', default = 5)
+    parser.add_argument('-C', '--count-404', type=int, metavar='COUNT',
+                         help='Web層の404単独検知(pattern_func_web_404)にのみ適用する閾値。'
+                              '404はブラウザの自動リクエストや自サイト側の壊れたアセット参照でも'
+                              '自然発生し他の検知パターンより弱い証拠のため、--countより高めの'
+                              '既定値にしている（2026-09-11、正規利用の誤ブロックを受けて分離）。',
+                         default=30)
     parser.add_argument('-a', '--address', type=ipv4adr, help='individually address entry to blacklist')
     parser.add_argument('-r', '--remove', type=ipv4adr, help='remove address entry from blacklist')
     parser.add_argument('-D', '--days', type=int, help='days of collection', default=1)
@@ -595,18 +633,26 @@ def main():
         if args.logfile:
             logger.warning('-a/-rが指定されているため、logfile指定(%s)は無視されます' % args.logfile)
         siplist = []
+        web404list = []
     elif args.logfile:
         # ファイルを明示指定した場合は種類を判別せず全パターンをまとめて適用する
-        # （過去ログの再生・特定ファイルでの検証用途）
+        # （過去ログの再生・特定ファイルでの検証用途）。404だけ閾値を分ける仕組みは
+        # 本番運用（3系統走査）のみ対象とし、こちらは従来通りpattern_func_all一本で扱う。
         siplist = get_iiplist(args.logfile, st, ed, pattern_func_all)
+        web404list = []
     else:
         # 本番運用時：mail.log/auth.log/syslogの3系統をそれぞれ専用パターンで走査し、
         # 検出結果（IPアドレスの出現リスト）を1本にまとめる。ブロック先はufwの
         # 同じブロックリストなので、どのログ由来かは区別せず合算してよい。
+        # Web層のみ、404（pattern_func_web_404）を切り離してsiplistに含めず別集計する
+        # （--count-404で他より高い閾値を適用するため。理由はpattern_func_web_404の
+        # docstring参照）。wp-login/xmlrpcへのPOST（pattern_func_web_login）は従来通り
+        # 他の検知パターンと同じsiplistに合算し--countで判定する。
         siplist = []
         siplist += get_iiplist(None, st, ed, pattern_func_maillog_v2, default_path=maillog_default)
         siplist += get_iiplist(None, st, ed, pattern_func_sshd, default_path=authlog_default)
-        siplist += get_iiplist(None, st, ed, pattern_func_web, default_path=web_log_default)
+        siplist += get_iiplist(None, st, ed, pattern_func_web_login, default_path=web_log_default)
+        web404list = get_iiplist(None, st, ed, pattern_func_web_404, default_path=web_log_default)
 
     if args.list:
         blklst = get_blocklist_ufw()
@@ -617,6 +663,7 @@ def main():
 
     # IPアドレス、登場回数のタプルリストにする
     items = array_count(siplist)
+    items404 = array_count(web404list)
     if args.address:
         items[str(args.address)] = 100
 
@@ -628,9 +675,19 @@ def main():
         for k in items:
             exclude = True if k in exclusions else False
             logger.info('Redord : %s (%d)%s' % (k, items[k], "" if exclude == False else "exclusion"))
+        for k in items404:
+            exclude = True if k in exclusions else False
+            logger.info('Redord(404) : %s (%d)%s' % (k, items404[k], "" if exclude == False else "exclusion"))
 
     #一定数(5)以上の出現回数の物のみの IPV4アドレスリストを作成する
     iplist = list(map(lambda t: ipv4adrset(t[0]), filter(lambda t: t[1] >= args.count, items.items())))
+
+    # 404単独検知は--count-404（既定30、--countより高め）を適用し、iplistへ合流する。
+    # 表示用の出現回数（items[s]）が参照できるよう、404のみでitemsに無いキーを補完する。
+    iplist404 = list(map(lambda t: ipv4adrset(t[0]), filter(lambda t: t[1] >= args.count_404, items404.items())))
+    for k, v in items404.items():
+        items.setdefault(k, v)
+    iplist += [x for x in iplist404 if x not in iplist]
 
     # 設定中のブロックリスト
     blklst = get_blocklist_ufw()
