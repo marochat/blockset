@@ -165,6 +165,15 @@ def ipv4adr(str):
     a = ipv4adrset(str)
     return a
 
+def ipv4adr_strict(s):
+    """ipv4adrset型の引数を形式チェック付きで読み取る関数（-k/--check用）"""
+    import ipaddress
+    try:
+        net = ipaddress.IPv4Network(s, strict=False)
+    except ValueError:
+        raise argparse.ArgumentTypeError('invalid IPv4 address: %s' % s)
+    return ipv4adrset(str(net.network_address) + ('/%d' % net.prefixlen if net.prefixlen < 32 else ''))
+
 def readfile_info(readfunc):
     """読み出すファイル名をログ出力するデコレータ"""
     def wrapper(*arg):
@@ -482,6 +491,14 @@ def find_whitelist_candidates(cache_days=7, min_age_days=60):
     return eligible, skipped_wide, spans, errors
 # ---- ここまで -y 関連 ----
 
+# 指定アドレスがブロックリストのどのエントリーに含まれるかを調べる（-k/--check）。
+# ipv4adrset.__eq__ は双方の短い方のマスクで比較するため、問い合わせ側が
+# 広いネットワーク（例: 1.2.0.0/16）だと一部だけ重なる狭いエントリー
+# （1.2.3.0/24）でも一致扱いになってしまう。ここでは「エントリーが問い合わせ
+# 範囲を丸ごと含む」場合だけをブロック済みとみなすため、マスク長も条件に加える。
+def check_blocked(addr, blklst):
+    return [b for b in blklst if b.msk <= addr.msk and b == addr]
+
 # IPアドレスオーダーチェック　変数チェック用デコレータ
 def oderck_argck(orderck_func):
     def wrapper(*arg):
@@ -585,6 +602,10 @@ def main():
                               '無く、かつAbuseIPDBでscore0/report0（/32はさらに最終報告1年以上前 or 無し）'
                               'のものを解除候補として提示し、確認(y/N)後にblocklistから解除してufwを'
                               '再起動する。-nと併用時は候補提示のみで解除は行わない。')
+    parser.add_argument('-k', '--check', type=ipv4adr_strict, nargs='+', metavar='IP',
+                         help='指定IPアドレス（複数可、CIDR可）がブロック対象になっているかを確認し、'
+                              'ブロックエントリー数と合わせて表示する（ログ走査・更新は行わない）。'
+                              '終了コード: 全件ブロック済なら0、未ブロックが1件でもあれば1')
 
     args = parser.parse_args()
 
@@ -632,6 +653,21 @@ def main():
         set_blocklist_ufw(newips)
         print('%d件を解除し、ufwを再起動しました。' % len(eligible))
         exit(0)
+
+    if args.check:
+        # -k/--checkは参照専用。ログ走査もblocklist更新も行わずに結果だけ表示して終了する。
+        blklst = get_blocklist_ufw()
+        all_blocked = True
+        for addr in args.check:
+            matched = check_blocked(addr, blklst)
+            wl = ' (whitelist)' if str(addr) in exclusions else ''
+            if matched:
+                logger.info('%s : BLOCKED by %s%s' % (addr, ', '.join(map(str, matched)), wl))
+            else:
+                all_blocked = False
+                logger.info('%s : not blocked%s' % (addr, wl))
+        logger.info('block entries : %d' % len(blklst))
+        exit(0 if all_blocked else 1)
 
     now = datetime.now(tz_jst)
     st = (now - timedelta(days=args.days))
