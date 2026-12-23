@@ -6,7 +6,8 @@
 # blockset.py本体（10年前に我流で作成）はmail.logの解析だけで手一杯だったため、
 # 対象ログをmail.logに限らず auth.log（SSHブルートフォース）・syslog（Webレイヤー
 # ＝リバースプロキシ経由の全ドメイン共通アクセスログ）にも広げ、検出パターン
-# （pattern_func_*）を作り直したもの。ブロック方式（ufw before.rulesの書き換え等）
+# （pattern_func_*）を作り直したもの。ブロック方式（当初は ufw before.rules の書き換え。
+# 2026-12-23 に ipset へ移行し、正本は /etc/ufw/blocklist.txt）
 # や運用ワークフロー（手動トリアージ、閾値・除外リストの扱い）はblockset.pyを
 # 踏襲し、変更していない。
 #
@@ -94,9 +95,16 @@ syslog_default = "/var/log/syslog"
 # Web層検知(pattern_func_web)はこちらを対象にする（2026-09-07修正）。
 web_log_default = "/var/log/docker/00_nginx_proxy_info.log"
 
+# before.rules はホワイトリスト（blacklist-ipset区間の外のACCEPT行）を読むためだけに使う。
+# ブロックリスト本体は2026-12-23に ipset へ移行し、正本は blocklist_file。
+# ufw起動時に /etc/ufw/before.init が blocklist_file を ipset 集合 ipset_name に読み込み、
+# before.rules の区間内の2行（-m set --match-set）がその集合を参照する。
 ipset_ufw = "/etc/ufw/before.rules"
 ipset_start_line = "blacklist-ipset-S"
 ipset_end_line = "blacklist-ipset-E"
+blocklist_file = "/etc/ufw/blocklist.txt"
+ipset_name = "blocklist"
+ipset_cmd = "/usr/sbin/ipset"
 
 tz_jst = timezone(timedelta(hours=9), name='JST')
 
@@ -331,28 +339,38 @@ def get_iiplist(lfile, st, ed, pattern_func, default_path=None):
             logger.error('file not found! : %s' % (logfile))
     return lst
 
-# 現在設定中のblocklistをリスト化
+# 現在設定中のblocklistをリスト化（正本 blocklist_file を読む。2026-12-23 ipset移行）
+# 関数名は abuseipdb_check.py などからの呼び出しを変えないため ufw のまま残す。
 def get_blocklist_ufw():
     blist = []
     try:
-        with open(ipset_ufw, 'r', encoding='utf-8') as fi:
+        with open(blocklist_file, 'r', encoding='utf-8') as fi:
             for line in fi:
-                if re.search(ipset_start_line, line):
-                    break
-            for line in fi:
-                res = re.match('^-A ufw-before-input.+ ([0-9./]+) .*', line)
-                if res:
-                    logger.debug(res[1])
-                    blist.append(ipv4adrset(res[1]))
-                if re.search(ipset_end_line, line):
-                    break
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if not re.match(r'^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$', line):
+                    logger.warning('blocklist: 形式外の行を無視します : %s' % line)
+                    continue
+                logger.debug(line)
+                blist.append(ipv4adrset(line))
     except FileNotFoundError:
-        logger.error('file not found! : %s' % (ipset_ufw))
+        logger.error('file not found! : %s' % (blocklist_file))
         exit('file not found')
     except PermissionError:
-        logger.error('can\'t read %s, please run as superuser!' % (ipset_ufw))
+        logger.error('can\'t read %s, please run as superuser!' % (blocklist_file))
         exit('permisson errro')
     return blist
+
+# ipset集合の現在の登録件数（取得できなければNone）
+def get_ipset_count():
+    try:
+        out = subprocess.run([ipset_cmd, 'list', ipset_name, '-t'],
+                             capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    res = re.search(r'^Number of entries: ([0-9]+)', out, re.M)
+    return int(res[1]) if res else None
 
 # ホワイトリスト（除外IP）を before.rules から読み取る。
 # blacklist-ipset区間の外側にある "-A ufw-before-input -s <IP> -j ACCEPT" 行が対象
@@ -532,48 +550,66 @@ def address_oder_check(newips, iplist, checkmask, checkcount, debug=False):
     newips = list(filter(lambda x: x not in map(lambda ip: str(ip), iplist), newips))
     return newips
 
-# ブロックリストをアップデートする（ufw版）
+# ブロックリストをアップデートする（ipset版、2026-12-23移行）
+# 1. 正本 blocklist_file を一時ファイル経由で置き換える（途中で落ちても正本は壊れない）
+# 2. ipset restore で一時集合を作って swap し、稼働中の集合を丸ごと入れ替える
+#    （ufw reload は不要。before.rules は -m set --match-set の2行で固定）
+# before.init start も同じ手順で正本を読み込むので、再起動後も同じ内容になる。
 def set_blocklist_ufw(newips):
-    # before.rules への追加行の作成(ログ出力とDocker対応)
-    ipset_lines = '\n'.join(map(lambda x: '-A ufw-before-input -s ' + x + ' -j auto-blocklist' ,newips)) + '\n'
-    ipset_lines += '\n'.join(map(lambda x: '-A DOCKER-USER -s ' + x + ' -j docker-blocklist' ,newips)) + '\n'
-    write_data = ''
+    seen = set()
+    entries = []
+    for x in newips:
+        if x not in seen:
+            seen.add(x)
+            entries.append(x)
+    entries.sort(key=lambda x: ipv4adrset(x).ips)
+
+    # 取り違えでリストが空になる・大半が消える事故を防ぐ（旧方式では起こりえた）
+    current = len(get_blocklist_ufw())
+    if len(entries) == 0 and current > 0:
+        logger.error('更新後のblocklistが0件になるため中止します（現在 %d件）' % current)
+        exit(1)
+    if current > 0 and len(entries) < current / 2:
+        logger.error('更新後のblocklistが %d件 → %d件と半分未満になるため中止します。'
+                     '意図した操作なら %s を直接編集してください' % (current, len(entries), blocklist_file))
+        exit(1)
+
+    tmp = blocklist_file + '.tmp'
     try:
-        with open(ipset_ufw, 'r', encoding='utf-8') as fi:
-            for line in fi:
-                write_data += line
-                if re.search(ipset_start_line, line):
-                    write_data += ipset_lines
-                    break
-            for line in fi:
-                if re.search(ipset_end_line, line):
-                    write_data += line
-                    break
-            for line in fi:
-                write_data += line
-    except FileNotFoundError:
-        logger.error('before.rules file not found!')
-        exit(1)
+        with open(tmp, 'w', encoding='utf-8') as fo:
+            fo.write(''.join(e + '\n' for e in entries))
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, blocklist_file)
     except PermissionError:
-        logger.error('can\'t read before.rules please check permission!')
+        logger.error('can\'t write to %s please run as superuser!' % blocklist_file)
         exit(1)
-    try:
-        logger.info('update ufw before.rules')
-        with open(ipset_ufw, 'w', encoding='utf-8') as fo:
-            fo.write(write_data)
-        subprocess.call(['/usr/sbin/ufw','reload'])
-    except PermissionError:
-        logger.error('can\'t write to before.rules please check permission!')
+    logger.info('update %s : %d件 → %d件' % (blocklist_file, current, len(entries)))
+
+    tmpset = ipset_name + '-tmp'
+    script = 'create %s hash:net family inet maxelem 65536 -exist\n' % ipset_name
+    script += 'create %s hash:net family inet maxelem 65536 -exist\n' % tmpset
+    script += 'flush %s\n' % tmpset
+    script += ''.join('add %s %s\n' % (tmpset, e) for e in entries)
+    script += 'swap %s %s\n' % (tmpset, ipset_name)
+    script += 'destroy %s\n' % tmpset
+    res = subprocess.run([ipset_cmd, 'restore', '-exist'], input=script,
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        subprocess.run([ipset_cmd, 'destroy', tmpset], capture_output=True)
+        logger.error('ipset への反映に失敗しました（%s は更新済み）: %s'
+                     % (blocklist_file, res.stderr.strip()))
+        logger.error('復旧するには sudo /etc/ufw/before.init start を実行してください')
         exit(1)
+    logger.info('update ipset %s : %s件' % (ipset_name, get_ipset_count()))
 
 def main():
     # オプション解析
-    parser = argparse.ArgumentParser(description='blockset2.py collection of unauthorized access list and restart firewall(ufw) - detection patterns reworked 2026-09-06')
+    parser = argparse.ArgumentParser(description='blockset2.py collection of unauthorized access list and update the ipset blocklist - detection patterns reworked 2026-09-06, ipset since 2026-12-23')
     parser.add_argument('logfile', nargs='?', help='input log file (omit to scan the 3 default sources: ' + maillog_default + ', ' + authlog_default + ', ' + web_log_default + ')', default=None)
     parser.add_argument('-n', '--none', action='store_true', help='Check only mode.')
     parser.add_argument('-f', '--force', action='store_true', help='bloclist force update, unless new record.')
     parser.add_argument('-d', '--debug', action='store_true', help='debug print mode')
-    parser.add_argument('-u', '--update', action='store_true', help='blocklist update and restart firewall(ufw)')
+    parser.add_argument('-u', '--update', action='store_true', help='blocklist update (/etc/ufw/blocklist.txt and ipset, no ufw reload)')
     parser.add_argument('-l', '--list', action='store_true', help='display blocklist')
     parser.add_argument('-o', '--orderck', type=int_tuple, metavar='MASK,COUNT', help='ipset order ckeck')
     parser.add_argument('-c', '--count', type=int, help='abuse count（Web層の404単独検知には適用されない。--count-404参照）', default = 5)
@@ -600,8 +636,8 @@ def main():
     parser.add_argument('-y', '--whitelist-check', action='store_true',
                          help='blocklist中の/24以下のエントリについて、当ホストでの検知が現存ログ全期間で'
                               '無く、かつAbuseIPDBでscore0/report0（/32はさらに最終報告1年以上前 or 無し）'
-                              'のものを解除候補として提示し、確認(y/N)後にblocklistから解除してufwを'
-                              '再起動する。-nと併用時は候補提示のみで解除は行わない。')
+                              'のものを解除候補として提示し、確認(y/N)後にblocklistから解除してipsetに'
+                              '反映する。-nと併用時は候補提示のみで解除は行わない。')
     parser.add_argument('-k', '--check', type=ipv4adr_strict, nargs='+', metavar='IP',
                          help='指定IPアドレス（複数可、CIDR可）がブロック対象になっているかを確認し、'
                               'ブロックエントリー数と合わせて表示する（ログ走査・更新は行わない）。'
@@ -643,7 +679,7 @@ def main():
         if args.none:
             logger.info('Check only mode のため解除は行いません。')
             exit(0)
-        ans = input('上記%d件をblocklistから解除してufwを再起動しますか？ [y/N]: ' % len(eligible))
+        ans = input('上記%d件をblocklistから解除しますか？ [y/N]: ' % len(eligible))
         if ans.strip().lower() != 'y':
             print('中止しました。blocklistは変更していません。')
             exit(0)
@@ -651,7 +687,7 @@ def main():
         blklst = get_blocklist_ufw()
         newips = [str(x) for x in blklst if str(x) not in remove_keys]
         set_blocklist_ufw(newips)
-        print('%d件を解除し、ufwを再起動しました。' % len(eligible))
+        print('%d件を解除し、ipsetに反映しました。' % len(eligible))
         exit(0)
 
     if args.check:
@@ -667,6 +703,12 @@ def main():
                 all_blocked = False
                 logger.info('%s : not blocked%s' % (addr, wl))
         logger.info('block entries : %d' % len(blklst))
+        n_set = get_ipset_count()
+        if n_set is None:
+            logger.warning('ipset %s の件数を取得できません（集合が無い、または権限不足）' % ipset_name)
+        elif n_set != len(blklst):
+            logger.warning('ipset %s は %d件で、%s と一致しません。sudo /etc/ufw/before.init start で読み込み直してください'
+                           % (ipset_name, n_set, blocklist_file))
         exit(0 if all_blocked else 1)
 
     now = datetime.now(tz_jst)
@@ -844,7 +886,7 @@ def main():
         newips = sorted(address_oder_check(newips, iplist, args.orderck[0], args.orderck[1], args.debug), key=lambda x: ipv4adrset(x).ips)
 
     # ブロックリストの更新
-    # アップデートフラグの場合は before.rules を書き換えてufwをreload
+    # アップデートフラグの場合は blocklist.txt と ipset を更新する（ufw reload は不要）
     if args.update:
         set_blocklist_ufw(newips)
 

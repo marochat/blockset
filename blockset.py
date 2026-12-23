@@ -258,6 +258,9 @@ def set_blocklist_ufw(newips):
         exit(1)
 
 def main():
+    # 2026-12-23: ブロックリストを ipset（正本 /etc/ufw/blocklist.txt）へ移行したため廃止。
+    # このスクリプトは before.rules の旧形式を書き戻し、ipset 参照の行を消してしまう。
+    sys.exit('blockset.py は廃止しました（2026-12-23 ipset 移行）。blockset2.py を使ってください')
     # オプション解析
     parser = argparse.ArgumentParser(description='blockset.py collection of unauthorized access list and restart firewall(ufw)')
     parser.add_argument('logfile', nargs='?', help='input log file default:' + maillog_default, default=None)

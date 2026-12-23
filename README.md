@@ -2,22 +2,27 @@
 
 ## コマンド概要
 メールサーバーログから不正ログイン履歴を収集して
-対象IPアドレスをブロックリストに追加してファイヤーウォールを再起動する
+対象IPアドレスをブロックリスト（ipset）に追加する
+
+> 2026-12-23 にブロックリストを ipset へ移行した。旧 blockset.py は廃止（実行するとエラーで止まる）。blockset2.py を使うこと。
 
 ## 使用環境
 - ubuntu20.04LTS ufw 環境
 ## 検査対象ログファイル（メールサーバーログ）
 - /var/log/mail.log
 - コマンドライン引数でログファイル名を渡す(*.gz対応)
-## 対象ブロックリスト
-- /etc/ufw/before.rules
-   ルールを挿入したい位置に指定のスタートコメントとエンドコメントを記載しておくこと
-### ex.)
+## 対象ブロックリスト（2026-12-23〜 ipset 方式）
+- 正本: `/etc/ufw/blocklist.txt`（1行1件の IPv4 アドレスまたは CIDR、root:root 0640）
+- ipset 集合 `blocklist`（hash:net）。ufw 起動時に `/etc/ufw/before.init` が正本を読み込む
+- `/etc/ufw/before.rules` の `blacklist-ipset-S`〜`blacklist-ipset-E` 区間には、集合を参照する次の2行だけを置く
 ```
-   ipset_start_line = "blacklist-ipset-S"
-   ipset_end_line = "blacklist-ipset-E"
+-A ufw-before-input -m set --match-set blocklist src -j auto-blocklist
+-A DOCKER-USER -m set --match-set blocklist src -j docker-blocklist
 ```
-リスト挿入位置に上記で指定した文字列が含まれるコメントを、start位置、end位置とする
+- 更新（`-u` `-a` `-r` `-y` など）では、正本を書き換えてから `ipset restore` + `swap` で集合を入れ替える。ufw reload はしない
+- 更新後の件数が0件、または半分未満になる場合は、取り違えとみなして中止する
+- ホワイトリストは従来どおり before.rules（区間の外にある ACCEPT 行）で管理する
+- 集合と正本がずれたとき（`-k` で警告が出る）は `sudo /etc/ufw/before.init start` で読み込み直す
 ## 主な機能
 - メールサーバーログから不正ログインの痕跡を収集(SASL Login Fail など)、
 指定回数以上アクセスがあった場合ファイヤーウォールのブロックリストに追加する
@@ -30,7 +35,7 @@
 ## ブロック状況の確認（blockset2.py `-k` / `--check`）
 指定したIPアドレスが現在のブロックリストでブロック対象になっているかを確認し、
 ブロックエントリー数と合わせて表示する。ログの走査やブロックリストの更新は行わない参照専用の操作。
-before.rulesを読むためroot権限で実行すること。
+blocklist.txt と before.rules を読むためroot権限で実行すること。
 
 ```
 $ sudo ./blockset2.py -k 1.2.3.4 5.6.7.89 5.6.0.0/16 8.8.8.8 203.0.113.5
@@ -46,5 +51,5 @@ block entries : 3
 - `/24` などネットワーク単位のエントリーに含まれるアドレスもブロック済みと判定し、該当したエントリーを表示する
 - 判定は、エントリーが指定範囲を丸ごと含む場合だけ `BLOCKED` とする（一部だけ重なる場合は `not blocked`）
 - ホワイトリスト（before.rulesのblacklist-ipset区間外にあるACCEPT行）に登録されているアドレスには `(whitelist)` を付ける
-- `block entries` はブロックリストのエントリー数（`ufw-before-input` 行の数。対になる `DOCKER-USER` 行は数えない）
+- `block entries` はブロックリスト（`/etc/ufw/blocklist.txt`）のエントリー数。ipset 集合の件数と一致しなければ警告を出す
 - 終了コード: 全件ブロック済みなら0、未ブロックが1件でもあれば1、IPアドレスの形式が不正なら2

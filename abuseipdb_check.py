@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-blockset.py が管理する ufw ブロックリスト（/etc/ufw/before.rules の
-blacklist-ipset区間）の各エントリについて、AbuseIPDB で悪質度を確認し、
+blockset2.py が管理するブロックリスト（正本 /etc/ufw/blocklist.txt。
+2026-12-23 までは /etc/ufw/before.rules の blacklist-ipset区間）の各エントリについて、AbuseIPDB で悪質度を確認し、
 スコア降順の一覧をコンソールに表示する。
 
 - BAN/解除など blocklist 自体の変更は一切行わない。
@@ -36,7 +36,9 @@ from datetime import datetime, timezone
 import requests
 from tqdm import tqdm
 
-from blockset import get_blocklist_ufw, get_whitelist_ufw, ipv4adrset
+# 2026-12-23: ブロックリストを ipset に移行したため、旧 blockset.py ではなく
+# blockset2.py の関数を使う（正本 /etc/ufw/blocklist.txt を読む）
+from blockset2 import get_blocklist_ufw, get_whitelist_ufw, ipv4adrset
 
 API_BASE = "https://api.abuseipdb.com/api/v2"
 DEFAULT_KEY_FILE = "/etc/blockset/abuseipdb_apikey"
