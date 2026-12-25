@@ -1,0 +1,58 @@
+#!/bin/sh
+#
+# before.init: if executable, called by ufw-init. See 'man ufw-framework' for
+#              details. Note that output from these scripts is not seen via the
+#              the ufw command, but instead via ufw-init.
+#
+# jagha: ブロックリストの ipset 集合 "blocklist" を用意する（2026-12-23）
+#   正本は /etc/ufw/blocklist.csv（cidr,added,last_block）。before.rules の
+#   "-m set --match-set blocklist" 行より先に集合が存在している必要がある。
+#   集合が無いと iptables-restore が失敗して ufw のルールが丸ごと入らないため、
+#   ファイルの読み込みに失敗しても空の集合だけは必ず作る（set -e は使わない）。
+#   詳細: jagha_server リポジトリの ipset_migration.md
+#
+
+SET=blocklist
+LIST=/etc/ufw/blocklist.csv
+# CSV がまだ無い（移行前）か、読めないときは旧形式を使う
+[ -r "$LIST" ] || LIST=/etc/ufw/blocklist.txt
+IPSET=/usr/sbin/ipset
+
+load_blocklist() {
+    "$IPSET" create "$SET" hash:net family inet maxelem 65536 -exist || return 1
+    [ -r "$LIST" ] || { echo "before.init: $LIST not found, $SET is left as is"; return 0; }
+    {
+        echo "create $SET-tmp hash:net family inet maxelem 65536 -exist"
+        echo "flush $SET-tmp"
+        # 先頭の列（CIDR）だけを渡す。列が1つだけの旧形式も読める
+        sed -nE "s#^([0-9.]+(/[0-9]+)?)(,.*)?\$#add $SET-tmp \1#p" "$LIST"
+        echo "swap $SET-tmp $SET"
+        echo "destroy $SET-tmp"
+    } | "$IPSET" restore -exist
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        echo "before.init: failed to load $LIST into $SET (rc=$rc)"
+        "$IPSET" destroy "$SET-tmp" 2>/dev/null
+        return 1
+    fi
+    return 0
+}
+
+case "$1" in
+start)
+    load_blocklist
+    ;;
+stop)
+    # 集合は消さない（ufw reload は stop → start の順に呼ぶ。
+    # ルールから参照されている間は消せず、消すとルールの参照も切れる）
+    ;;
+status)
+    "$IPSET" list "$SET" -t
+    ;;
+flush-all)
+    ;;
+*)
+    echo "'$1' not supported"
+    echo "Usage: before.init {start|stop|flush-all|status}"
+    ;;
+esac

@@ -1,0 +1,66 @@
+#!/usr/bin/perl
+########################################################
+# ufw_effectiveness — UFWブロックリストの「駆除効果」レポート
+#
+# 1. 現在のブロックリスト登録状況（/etc/ufw/blocklist.csvのスナップショット。
+#    blockset2.pyが管理するipsetの正本を、個別IPとCIDRレンジに分けて集計。
+#    2026-12-23まではbefore.rulesのblacklist-ipset-S〜E区間を数えていた）
+# 2. 本日、既にブロック済みのIPからの「悪あがき」アクセス（blockset.py自身の
+#    auto-blocklistチェインが実際にDROPした[BLOCKLIST]ログ）をIP別に集計し、
+#    トップNを表示する。[UFW BLOCK]（未登録ポートへの一般的な背景ノイズ）は
+#    対象外——あくまで「既に登録済みのIPがどれだけ往生際悪く来ているか」を
+#    見るのが目的のため。
+########################################################
+
+use strict;
+use warnings;
+
+# 2026-12-23: ブロックリストを ipset に移行したため、正本 /etc/ufw/blocklist.csv を数える
+my $BlocklistFile = $ENV{'ufw_effectiveness_blocklist'} || '/etc/ufw/blocklist.csv';
+my $TopN        = $ENV{'ufw_effectiveness_top_n'} || 10;
+
+# ---- 1. 現在のブロックリスト登録状況（blocklist.csvの直接スナップショット）----
+my ($nTotal, $nSingle, $nRange) = (0, 0, 0);
+if (open(my $fh, '<', $BlocklistFile)) {
+    while (my $line = <$fh>) {
+        next unless $line =~ m{^(\d+\.\d+\.\d+\.\d+(?:/\d+)?)\s*(?:,|$)};
+        $nTotal++;
+        if ($1 =~ m{/}) { $nRange++; } else { $nSingle++; }
+    }
+    close($fh);
+} else {
+    print "（ブロックリスト本体 $BlocklistFile が読み取れませんでした）\n\n";
+}
+
+printf("現在のブロックリスト登録状況：合計 %d 件（個別IP: %d件、CIDRレンジ: %d件）\n\n",
+    $nTotal, $nSingle, $nRange);
+
+# ---- 2. 本日の「悪あがき」アクセス集計（[BLOCKLIST]のみ、[UFW BLOCK]は対象外）----
+my %Counts;
+my $GrandTotal = 0;
+
+while (my $line = <STDIN>) {
+    chomp $line;
+    next unless $line =~ /\[BLOCKLIST\]/;
+    next unless $line =~ /SRC=(\d+\.\d+\.\d+\.\d+)/;
+    $Counts{$1}++;
+    $GrandTotal++;
+}
+
+if ($GrandTotal == 0) {
+    print "本日、既にブロック済みのIPからのアクセスはありませんでした（大人しい一日でした）。\n";
+} else {
+    printf("本日、既にブロック済みのIPからの往生際の悪いアクセスを合計 %d 件、駆除しました。\n\n",
+        $GrandTotal);
+    my @ranked = sort { $Counts{$b} <=> $Counts{$a} } keys %Counts;
+    my $n = scalar(@ranked);
+    printf("悪あがきアクセス トップ%d（対象IP %d件中）:\n", ($n < $TopN ? $n : $TopN), $n);
+    my $rank = 0;
+    for my $ip (@ranked) {
+        last if $rank >= $TopN;
+        $rank++;
+        printf("   %2d. %-16s %5d 回\n", $rank, $ip, $Counts{$ip});
+    }
+}
+
+# vi: shiftwidth=3 tabstop=3 et

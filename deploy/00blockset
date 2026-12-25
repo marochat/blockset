@@ -1,0 +1,4 @@
+#!/bin/sh
+# ブロックリスト（/etc/ufw/blocklist.csv）の最終ブロック日時を ufw.log から更新する。
+# 00logwatch・logrotate より先に動くよう、この名前で /etc/cron.daily/ に置く。
+/home/mamiyan/project/blockset/blockset2.py -t 2>&1 | /usr/bin/logger -t blockset

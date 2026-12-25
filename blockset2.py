@@ -7,7 +7,7 @@
 # 対象ログをmail.logに限らず auth.log（SSHブルートフォース）・syslog（Webレイヤー
 # ＝リバースプロキシ経由の全ドメイン共通アクセスログ）にも広げ、検出パターン
 # （pattern_func_*）を作り直したもの。ブロック方式（当初は ufw before.rules の書き換え。
-# 2026-12-23 に ipset へ移行し、正本は /etc/ufw/blocklist.txt）
+# 2026-12-23 に ipset へ移行し、正本は /etc/ufw/blocklist.csv）
 # や運用ワークフロー（手動トリアージ、閾値・除外リストの扱い）はblockset.pyを
 # 踏襲し、変更していない。
 #
@@ -63,6 +63,10 @@ from datetime import datetime, timezone, timedelta, tzinfo
 import subprocess
 # logrottateのgzipファイルに対応するため
 import gzip
+import csv
+import fcntl
+import ipaddress
+from contextlib import contextmanager
 
 from logging import getLogger, StreamHandler, DEBUG, INFO
 # check_entries()内のtqdmプログレスバーが表示されている間にlogger出力が発生すると
@@ -102,7 +106,14 @@ web_log_default = "/var/log/docker/00_nginx_proxy_info.log"
 ipset_ufw = "/etc/ufw/before.rules"
 ipset_start_line = "blacklist-ipset-S"
 ipset_end_line = "blacklist-ipset-E"
-blocklist_file = "/etc/ufw/blocklist.txt"
+# 正本は CSV（cidr,added,last_block）。added は登録日、last_block は ufw.log に最後に
+# DROP が記録された日時（-t/--touch で更新。一度も来ていなければ空）。
+blocklist_file = "/etc/ufw/blocklist.csv"
+blocklist_fields = ["cidr", "added", "last_block"]
+# 正本の読み込み〜書き換えを直列化するロック（毎日の -t と手動の -u/-r/-y の衝突防止）
+blocklist_lock = "/run/lock/blockset.lock"
+# ブロック（DROP）のログ。logrotate 済みの世代（.gz 含む）も対象にする
+ufwlog_default = "/var/log/ufw.log"
 ipset_name = "blocklist"
 ipset_cmd = "/usr/sbin/ipset"
 
@@ -339,28 +350,63 @@ def get_iiplist(lfile, st, ed, pattern_func, default_path=None):
             logger.error('file not found! : %s' % (logfile))
     return lst
 
-# 現在設定中のblocklistをリスト化（正本 blocklist_file を読む。2026-12-23 ipset移行）
-# 関数名は abuseipdb_check.py などからの呼び出しを変えないため ufw のまま残す。
-def get_blocklist_ufw():
-    blist = []
+# 正本の読み込み〜書き換えの間、他のblockset2プロセスを待たせる
+@contextmanager
+def blocklist_locked():
     try:
-        with open(blocklist_file, 'r', encoding='utf-8') as fi:
-            for line in fi:
-                line = line.strip()
-                if not line or line.startswith('#'):
+        fh = open(blocklist_lock, 'w')
+    except PermissionError:
+        logger.error('can\'t open %s please run as superuser!' % blocklist_lock)
+        exit(1)
+    with fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+# 正本(CSV)を {cidr: {'added':..., 'last_block':...}} で読み込む
+def read_blocklist_records():
+    records = {}
+    try:
+        with open(blocklist_file, 'r', encoding='utf-8', newline='') as fi:
+            for row in csv.reader(fi):
+                if not row or row[0].startswith('#') or row[0] == blocklist_fields[0]:
                     continue
-                if not re.match(r'^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$', line):
-                    logger.warning('blocklist: 形式外の行を無視します : %s' % line)
+                key = row[0].strip()
+                try:
+                    ipaddress.IPv4Network(key, strict=False)
+                except ValueError:
+                    logger.warning('blocklist: 形式外の行を無視します : %s' % ','.join(row))
                     continue
-                logger.debug(line)
-                blist.append(ipv4adrset(line))
+                row += [''] * (3 - len(row))
+                records[key] = {'added': row[1].strip(), 'last_block': row[2].strip()}
     except FileNotFoundError:
         logger.error('file not found! : %s' % (blocklist_file))
         exit('file not found')
     except PermissionError:
         logger.error('can\'t read %s, please run as superuser!' % (blocklist_file))
         exit('permisson errro')
-    return blist
+    return records
+
+# 正本(CSV)を一時ファイル経由で置き換える（途中で落ちても正本は壊れない）
+def write_blocklist_records(records):
+    tmp = blocklist_file + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='') as fo:
+            os.chmod(tmp, 0o640)
+            w = csv.writer(fo, lineterminator='\n')
+            w.writerow(blocklist_fields)
+            for key in sorted(records, key=lambda x: (ipv4adrset(x).ips, ipv4adrset(x).msk)):
+                w.writerow([key, records[key]['added'], records[key]['last_block']])
+            fo.flush()
+            os.fsync(fo.fileno())
+        os.replace(tmp, blocklist_file)
+    except PermissionError:
+        logger.error('can\'t write to %s please run as superuser!' % blocklist_file)
+        exit(1)
+
+# 現在設定中のblocklistをリスト化
+# 関数名は abuseipdb_check.py などからの呼び出しを変えないため ufw のまま残す。
+def get_blocklist_ufw():
+    return [ipv4adrset(key) for key in read_blocklist_records()]
 
 # ipset集合の現在の登録件数（取得できなければNone）
 def get_ipset_count():
@@ -398,116 +444,103 @@ def get_whitelist_ufw():
         logger.warning('can\'t read %s, whitelist is empty (run as superuser)' % (ipset_ufw))
     return wlist
 
-# ---- ここから -y（活動停止エントリの解除候補提示）関連 ----
-# 対象ログ(mail.log/auth.log/web_log)ごとの検知用パターン関数の対応表。
-# -yでは検知件数の閾値(--count)は使わず、1回でも検知があれば「当ホストで
-# まだ活動あり」として解除候補から除外する（閾値以下だからといって完全に
-# 無害とは言えないため、解除判定は閾値なしの厳しい側に倒す）。
-_WHITELIST_LOG_SOURCES = [
-    (maillog_default, pattern_func_maillog_v2),
-    (authlog_default, pattern_func_sshd),
-    (web_log_default, pattern_func_web),
-]
+# ---- ここから 最終ブロック日時（-t）と、それを使った解除（-y）関連 ----
+# ブロック済みのIPはパケットがDROPされてmail/ssh/Webのログに届かないため、
+# 「今も来ているか」はDROPのログ（[BLOCKLIST] / [UFW DOCKER]）で判断する。
+# AbuseIPDBは使わない（2026-12-26、無料枠の節約と照会時間の問題による方針変更）。
 
-def get_available_log_span_days(default_path):
-    """default_path*で実際に残っているログ世代（logrotateの.gz含む）のうち
-    最古のmtimeから現在までの経過日数を返す。ログ源ごとに保持設定
-    （weekly*4 vs daily*14等）が違うため、"-D30相当"を名乗るために
-    実際に何日分確認できたかを算出し、結果表示で明記するのに使う。
-    ファイルが1つも無ければ0を返す。"""
-    files = glob.glob(default_path + '*')
-    if not files:
-        return 0.0
-    oldest = min(os.path.getmtime(f) for f in files)
-    return (datetime.now().timestamp() - oldest) / 86400
+def scan_block_log(files):
+    """DROPログを走査し、({送信元IP: 最後のdatetime}, 最古の行のdatetime) を返す。
+    行頭がISO 8601の日時であること（rsyslogの既定形式、journalctl -o short-iso）が前提。"""
+    last = {}
+    oldest = None
+    for path in files:
+        try:
+            with (gzip.open(path, 'rt', encoding='utf-8', errors='replace') if path.endswith('.gz')
+                  else open(path, 'r', encoding='utf-8', errors='replace')) as fh:
+                for line in fh:
+                    if '[BLOCKLIST]' not in line and '[UFW DOCKER]' not in line:
+                        continue
+                    res = re.match(r'(\S+) .*\bSRC=([0-9]+(?:\.[0-9]+){3}) ', line)
+                    if not res:
+                        continue
+                    try:
+                        dt = datetime.fromisoformat(res[1])
+                    except ValueError:
+                        continue
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=tz_jst)
+                    if res[2] not in last or dt > last[res[2]]:
+                        last[res[2]] = dt
+                    if oldest is None or dt < oldest:
+                        oldest = dt
+        except FileNotFoundError:
+            continue    # 走査中にlogrotateされた場合
+    return last, oldest
 
-def get_local_detected_ips():
-    """3系統ログの現存する全世代を走査し、閾値を問わず1回でも検知パターンに
-    マッチしたIPアドレスの集合と、ログ源ごとの実確認日数(get_available_log_span_days)
-    を返す。-D引数には依存せず、実際にディスク上に残っている範囲を丸ごと見る
-    （-D30を指定しても物理的に30日分残っていないログ源があるため）。"""
-    detected = set()
-    spans = {}
-    now = datetime.now(tz_jst)
-    for path, pattern_func in _WHITELIST_LOG_SOURCES:
-        span_days = get_available_log_span_days(path)
-        spans[path] = span_days
-        # st を実際に残っている最古世代より前に設定し、現存する全ファイルを対象にする
-        st = now - timedelta(days=span_days + 1)
-        detected.update(get_iiplist(None, st, now, pattern_func, default_path=path))
-    return detected, spans
+def parse_date(s):
+    """added / last_block の文字列をdatetimeにする（空・不正ならNone）"""
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=tz_jst)
 
-def find_whitelist_candidates(cache_days=7, min_age_days=60):
-    """blocklist中から解除候補を選ぶ。
-    対象は /24 以下（msk>=24）のエントリのみ：/16・/20はAbuseIPDBの
-    check-block(/24までしか対応しない)では代表アドレス1点しか確認できず、
-    誤って範囲全体を解除する危険があるため対象外とする。
-    条件（該当エントリのmskにより判定内容が変わる。詳細はコメント参照）：
-      - 当ホストの現存ログ全期間で検知が1回も無いこと（get_local_detected_ips）
-      - AbuseIPDBでscore=0 かつ 期間内report=0であること
-      - /32のみ：最終報告(lastReportedAt)がmin_age_days（既定60日）以上前、
-        または報告自体が一度も無いこと。
-        当初は365日にしていたが、/24側がAbuseIPDB無料枠のcheck-block API上限
-        (30日, FREE_TIER_CHECK_BLOCK_MAX_AGE)により実質30日基準にしかできない
-        非対称さ（/32だけ極端に長く残り続ける）が気になったため、2026-09-11に
-        60日へ短縮した（365日と30日の折衷。/24と完全に同じ30日にはせず、
-        「1ヶ月静かならもう来ない」と決め切るには一段階の余裕を残す趣旨）。
-        /24側は変わらず、この日数条件自体を適用しない（check-block API上限のため
-        検証不能。代わりに結果へその旨を注記する）。
-    戻り値: (eligible, skipped_wide, spans, errors)
-      eligible: [(key, msk, info, note), ...]
-    """
-    from abuseipdb_check import (
-        load_api_key, load_cache, check_entries,
-        DEFAULT_KEY_FILE, DEFAULT_CACHE_FILE, FREE_TIER_CHECK_BLOCK_MAX_AGE,
-    )
+def merge_last_block(records, last):
+    """送信元IPごとの最終日時を、それを含むエントリのlast_blockへ反映する。
+    新しい日時だけを採用する。戻り値は変更したエントリ数。"""
+    by_net = {}
+    for key in records:
+        by_net.setdefault(ipaddress.IPv4Network(key, strict=False), []).append(key)
+    prefixes = {n.prefixlen for n in by_net}
+    changed = set()
+    for ip, dt in last.items():
+        for p in prefixes:
+            for key in by_net.get(ipaddress.IPv4Network('%s/%d' % (ip, p), strict=False), []):
+                cur = parse_date(records[key]['last_block'])
+                new = dt.replace(microsecond=0)
+                if cur is None or new > cur:
+                    records[key]['last_block'] = new.isoformat()
+                    changed.add(key)
+    return len(changed)
 
-    blklst = get_blocklist_ufw()
-    candidates = [e for e in blklst if e.msk >= 24]
-    skipped_wide = len(blklst) - len(candidates)
+def refresh_last_block(records):
+    """ufw.logの現存全世代からrecordsのlast_blockを更新する（ファイルには書かない）。
+    戻り値: (変更件数, DROPの記録があった送信元IP数)"""
+    files = [f for f in glob.glob(ufwlog_default + '*') if re.search(r'\.log(\.[0-9]+(\.gz)?)?$', f)]
+    last, oldest = scan_block_log(files)
+    known = [d for d in (parse_date(r['last_block']) for r in records.values()) if d]
+    # DROPは毎時間のように起きるので、記録済みの最新日時より後ろからしかログが
+    # 残っていなければ、その間の分は取りこぼしている（-t が何日も動いていない）。
+    if known and oldest and oldest > max(known):
+        logger.warning('%s 〜 %s のDROPログが残っておらず、最終ブロック日時に反映できていません'
+                       % (max(known).isoformat(), oldest.isoformat()))
+    return merge_last_block(records, last), len(last)
 
-    local_detected, spans = get_local_detected_ips()
-    locally_active = set()
-    for ip in local_detected:
-        adr = ipv4adrset(ip)
-        for e in candidates:
-            if adr == e:  # __eq__は狭い方のマスクで包含判定される
-                locally_active.add(str(e))
-    to_check = [e for e in candidates if str(e) not in locally_active]
+def touch_blocklist():
+    """-t: 正本のlast_blockを更新する。登録内容は変わらないのでipsetには触れない。"""
+    with blocklist_locked():
+        records = read_blocklist_records()
+        changed, nsrc = refresh_last_block(records)
+        if changed:
+            write_blocklist_records(records)
+    logger.info('最終ブロック日時を更新 : %d件（全%d件、DROP送信元 %d IP）' % (changed, len(records), nsrc))
+    if nsrc == 0:
+        logger.warning('%s にDROPの記録がありません。ログの出力を確認してください' % ufwlog_default)
 
-    api_key = load_api_key(DEFAULT_KEY_FILE)
-    cache = load_cache(DEFAULT_CACHE_FILE)
-    with logging_redirect_tqdm(loggers=[logger]):
-        results, calls_made, cache_hits, errors = check_entries(
-            to_check, api_key, cache, cache_file=DEFAULT_CACHE_FILE,
-            cache_days=cache_days, max_age_days=min_age_days, sleep=1.0, timeout=10.0)
-        logger.info('AbuseIPDB確認(-y): %d件中%d件を新規問い合わせ、%d件はキャッシュ流用'
-                     % (len(to_check), calls_made, cache_hits))
-
-    eligible = []
-    for key, msk, info in results:
-        if info["score"] != 0 or info["total_reports"] != 0:
-            continue
-        if msk == 32:
-            last = info.get("last_reported")
-            if last and last != "-":
-                try:
-                    age_days = (datetime.now(timezone.utc)
-                                - datetime.fromisoformat(last.replace("Z", "+00:00"))).days
-                except ValueError:
-                    age_days = None
-                if age_days is None or age_days < min_age_days:
-                    continue
-                note = "score0/report0、最終報告%sで%d日以上経過" % (last, min_age_days)
-            else:
-                note = "score0/report0、報告履歴なし"
-        else:
-            note = ("score0/report0（AbuseIPDB無料枠のためcheck-blockは直近%d日のみ確認、"
-                     "1年条件は判定不能のため未適用）" % FREE_TIER_CHECK_BLOCK_MAX_AGE)
-        eligible.append((key, msk, info, note))
-
-    return eligible, skipped_wide, spans, errors
-# ---- ここまで -y 関連 ----
+def find_release_candidates(records, days, now=None):
+    """added と last_block の新しい方から days 日以上たったエントリを、古い順に返す。
+    日付がどちらも読めないエントリは判断できないので対象にしない。
+    戻り値: [(key, 基準日時), ...]"""
+    now = now or datetime.now(tz_jst)
+    ret = []
+    for key, rec in records.items():
+        dates = [d for d in (parse_date(rec['added']), parse_date(rec['last_block'])) if d]
+        if dates and now - max(dates) >= timedelta(days=days):
+            ret.append((key, max(dates)))
+    ret.sort(key=lambda t: (t[1], ipv4adrset(t[0]).ips))
+    return ret
+# ---- ここまで -t / -y 関連 ----
 
 # 指定アドレスがブロックリストのどのエントリーに含まれるかを調べる（-k/--check）。
 # ipv4adrset.__eq__ は双方の短い方のマスクで比較するため、問い合わせ側が
@@ -550,41 +583,37 @@ def address_oder_check(newips, iplist, checkmask, checkcount, debug=False):
     newips = list(filter(lambda x: x not in map(lambda ip: str(ip), iplist), newips))
     return newips
 
-# ブロックリストをアップデートする（ipset版、2026-12-23移行）
-# 1. 正本 blocklist_file を一時ファイル経由で置き換える（途中で落ちても正本は壊れない）
+# ブロックリストをアップデートする（ipset版、2026-12-23移行。正本は2026-12-26にCSV化）
+# 1. 正本 blocklist_file を一時ファイル経由で置き換える
 # 2. ipset restore で一時集合を作って swap し、稼働中の集合を丸ごと入れ替える
 #    （ufw reload は不要。before.rules は -m set --match-set の2行で固定）
 # before.init start も同じ手順で正本を読み込むので、再起動後も同じ内容になる。
-def set_blocklist_ufw(newips):
-    seen = set()
-    entries = []
-    for x in newips:
-        if x not in seen:
-            seen.add(x)
-            entries.append(x)
-    entries.sort(key=lambda x: ipv4adrset(x).ips)
+# base は newips を作る元にしたリスト。base との差分だけをロック中に読み直した正本へ
+# 適用するので、その間に他プロセスが行った更新（-t の日時、別の -u の追加）は消えない。
+def set_blocklist_ufw(newips, base):
+    with blocklist_locked():
+        records = read_blocklist_records()
+        current = len(records)
+        for key in set(base) - set(newips):
+            records.pop(key, None)
+        today = datetime.now(tz_jst).date().isoformat()
+        for key in set(newips) - set(base):
+            records.setdefault(key, {'added': today, 'last_block': ''})
 
-    # 取り違えでリストが空になる・大半が消える事故を防ぐ（旧方式では起こりえた）
-    current = len(get_blocklist_ufw())
-    if len(entries) == 0 and current > 0:
-        logger.error('更新後のblocklistが0件になるため中止します（現在 %d件）' % current)
-        exit(1)
-    if current > 0 and len(entries) < current / 2:
-        logger.error('更新後のblocklistが %d件 → %d件と半分未満になるため中止します。'
-                     '意図した操作なら %s を直接編集してください' % (current, len(entries), blocklist_file))
-        exit(1)
+        # 取り違えでリストが空になる・大半が消える事故を防ぐ（旧方式では起こりえた）
+        if len(records) == 0 and current > 0:
+            logger.error('更新後のblocklistが0件になるため中止します（現在 %d件）' % current)
+            exit(1)
+        if current > 0 and len(records) < current / 2:
+            logger.error('更新後のblocklistが %d件 → %d件と半分未満になるため中止します。'
+                         '意図した操作なら %s を直接編集してください' % (current, len(records), blocklist_file))
+            exit(1)
+        write_blocklist_records(records)
+        logger.info('update %s : %d件 → %d件' % (blocklist_file, current, len(records)))
+        load_ipset(list(records))
 
-    tmp = blocklist_file + '.tmp'
-    try:
-        with open(tmp, 'w', encoding='utf-8') as fo:
-            fo.write(''.join(e + '\n' for e in entries))
-        os.chmod(tmp, 0o640)
-        os.replace(tmp, blocklist_file)
-    except PermissionError:
-        logger.error('can\'t write to %s please run as superuser!' % blocklist_file)
-        exit(1)
-    logger.info('update %s : %d件 → %d件' % (blocklist_file, current, len(entries)))
-
+# ipset集合の中身を entries に入れ替える
+def load_ipset(entries):
     tmpset = ipset_name + '-tmp'
     script = 'create %s hash:net family inet maxelem 65536 -exist\n' % ipset_name
     script += 'create %s hash:net family inet maxelem 65536 -exist\n' % tmpset
@@ -609,7 +638,7 @@ def main():
     parser.add_argument('-n', '--none', action='store_true', help='Check only mode.')
     parser.add_argument('-f', '--force', action='store_true', help='bloclist force update, unless new record.')
     parser.add_argument('-d', '--debug', action='store_true', help='debug print mode')
-    parser.add_argument('-u', '--update', action='store_true', help='blocklist update (/etc/ufw/blocklist.txt and ipset, no ufw reload)')
+    parser.add_argument('-u', '--update', action='store_true', help='blocklist update (/etc/ufw/blocklist.csv and ipset, no ufw reload)')
     parser.add_argument('-l', '--list', action='store_true', help='display blocklist')
     parser.add_argument('-o', '--orderck', type=int_tuple, metavar='MASK,COUNT', help='ipset order ckeck')
     parser.add_argument('-c', '--count', type=int, help='abuse count（Web層の404単独検知には適用されない。--count-404参照）', default = 5)
@@ -633,11 +662,15 @@ def main():
     parser.add_argument('-s', '--search', type=int, metavar='NUM',
                          help='出現回数上位NUM件の新規候補についてAbuseIPDBで悪質度を確認し、'
                               'New record表示に併記する（abuseipdb_check.pyのkey-file/cache-fileを共用）')
-    parser.add_argument('-y', '--whitelist-check', action='store_true',
-                         help='blocklist中の/24以下のエントリについて、当ホストでの検知が現存ログ全期間で'
-                              '無く、かつAbuseIPDBでscore0/report0（/32はさらに最終報告1年以上前 or 無し）'
-                              'のものを解除候補として提示し、確認(y/N)後にblocklistから解除してipsetに'
-                              '反映する。-nと併用時は候補提示のみで解除は行わない。')
+    parser.add_argument('-t', '--touch', action='store_true',
+                         help='ufw.log から各エントリの最終ブロック日時を読み取り、正本に記録する'
+                              '（登録内容とipsetは変えない。cron.dailyから毎日実行する）')
+    parser.add_argument('-y', '--release', type=int, nargs='?', const=30, default=None, metavar='DAYS',
+                         help='登録日と最終ブロック日時の新しい方からDAYS日以上（既定30日）たった'
+                              'エントリを解除候補として古い順に提示し、確認(y/N)後に解除する。'
+                              'AbuseIPDBは使わない。-nと併用時は提示のみ（-n -y の順に書く）')
+    parser.add_argument('-m', '--max-release', type=int, default=300, metavar='NUM',
+                         help='-y で1回に解除する件数の上限（既定300）')
     parser.add_argument('-k', '--check', type=ipv4adr_strict, nargs='+', metavar='IP',
                          help='指定IPアドレス（複数可、CIDR可）がブロック対象になっているかを確認し、'
                               'ブロックエントリー数と合わせて表示する（ログ走査・更新は行わない）。'
@@ -660,33 +693,47 @@ def main():
     global exclusions
     exclusions = get_whitelist_ufw()
 
-    if args.whitelist_check:
-        # -y: 独立した動作モード。通常のログスキャン(-D日数分の新規検知)とは
-        # 目的が違う（既存blocklistの中から解除できそうなものを探す）ため、
-        # 以降の共通ロジックには合流させずここで完結させる。
-        eligible, skipped_wide, spans, ab_errors = find_whitelist_candidates()
-        for e in ab_errors:
-            logger.warning(e)
-        logger.info('確認期間 mail.log/auth.log: 実質%.1f日 / Web層: 実質%.1f日 (それぞれのログの実際の保持日数)'
-                     % (spans.get(maillog_default, 0.0), spans.get(web_log_default, 0.0)))
-        logger.info('/16・/20など範囲全体を検証できないエントリ %d件は対象外' % skipped_wide)
-        if not eligible:
-            logger.info('解除候補なし')
+    if args.touch:
+        touch_blocklist()
+        exit(0)
+
+    if args.release is not None:
+        # -y: 独立した動作モード。既存blocklistの中から、しばらく来ていないものを解除する。
+        if args.release < 1 or args.max_release < 1:
+            parser.error('-y と -m には1以上を指定してください')
+        # 候補を選ぶ前に、今日までのDROPを反映する（-n のときはファイルに書かない）
+        if args.none:
+            records = read_blocklist_records()
+            nsrc = refresh_last_block(records)[1]
+        else:
+            with blocklist_locked():
+                records = read_blocklist_records()
+                changed, nsrc = refresh_last_block(records)
+                if changed:
+                    write_blocklist_records(records)
+        if nsrc == 0:
+            # ログが止まっていると全エントリが「来ていない」ように見えてしまう
+            logger.error('%s にDROPの記録がないため、解除の判定を中止します' % ufwlog_default)
+            exit(1)
+        found = find_release_candidates(records, args.release)
+        if not found:
+            logger.info('解除候補なし（%d日以上）' % args.release)
             exit(0)
-        print('解除候補 (%d件):' % len(eligible))
-        for key, msk, info, note in eligible:
-            print('  %-18s %s' % (key, note))
+        eligible = found[:args.max_release]
+        print('解除候補 (%d件中、古い順に%d件):' % (len(found), len(eligible)))
+        for key, base_date in eligible:
+            rec = records[key]
+            print('  %-18s 登録 %s  最終ブロック %s' % (key, rec['added'] or '-', rec['last_block'][:16] or 'なし'))
         if args.none:
             logger.info('Check only mode のため解除は行いません。')
             exit(0)
         ans = input('上記%d件をblocklistから解除しますか？ [y/N]: ' % len(eligible))
         if ans.strip().lower() != 'y':
-            print('中止しました。blocklistは変更していません。')
+            print('中止しました。登録内容は変更していません。')
             exit(0)
-        remove_keys = {key for key, _, _, _ in eligible}
-        blklst = get_blocklist_ufw()
-        newips = [str(x) for x in blklst if str(x) not in remove_keys]
-        set_blocklist_ufw(newips)
+        base = list(records)
+        remove_keys = {key for key, _ in eligible}
+        set_blocklist_ufw([k for k in base if k not in remove_keys], base)
         print('%d件を解除し、ipsetに反映しました。' % len(eligible))
         exit(0)
 
@@ -779,6 +826,7 @@ def main():
     # 設定中のブロックリスト（グレーゾーン判定でも「既にブロック済みか」を使うため先に取得する）
     blklst = get_blocklist_ufw()
     newips = list(map(lambda x: str(x), blklst))
+    base = list(newips)     # 更新時に差分を取るための元リスト
 
     # 404単独検知は--count-404（既定100、--countより高め）を適用し、iplistへ合流する。
     # 表示用の出現回数（items[s]）が参照できるよう、404のみでitemsに無いキーを補完する。
@@ -886,9 +934,9 @@ def main():
         newips = sorted(address_oder_check(newips, iplist, args.orderck[0], args.orderck[1], args.debug), key=lambda x: ipv4adrset(x).ips)
 
     # ブロックリストの更新
-    # アップデートフラグの場合は blocklist.txt と ipset を更新する（ufw reload は不要）
+    # アップデートフラグの場合は blocklist.csv と ipset を更新する（ufw reload は不要）
     if args.update:
-        set_blocklist_ufw(newips)
+        set_blocklist_ufw(newips, base)
 
 if __name__ == '__main__':
     main()
